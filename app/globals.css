@@ -1,0 +1,31 @@
+/* True full-window shell: no white margin, no page scrollbar */
+html {
+  margin: 0;
+  padding: 0;
+  width: 100%;
+  height: 100%;
+  overflow: hidden;
+  background: #16171b;
+  color-scheme: dark;
+}
+body {
+  margin: 0;
+  padding: 0;
+  width: 100%;
+  height: 100%;
+  min-height: 100dvh;
+  max-height: 100dvh;
+  overflow: hidden;
+  background: #16171b;
+  position: fixed;
+  inset: 0;
+}
+/* Next.js root wrappers must also fill the viewport */
+body > * {
+  width: 100%;
+  height: 100%;
+  min-height: 100%;
+  max-height: 100%;
+  overflow: hidden;
+}
+*, *::before, *::after { box-sizing: border-box; }

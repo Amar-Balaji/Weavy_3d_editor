@@ -261,7 +261,8 @@ const NUMERIC_KEYS = new Set(['ambient', 'sun', 'sunAz', 'sceneTransition', 'sce
 
 async function loadSettings() {
   try { Object.assign(settings, JSON.parse(localStorage.getItem('sc-settings') || '{}')); } catch (e) { console.warn(e); }
-  if (settings.displayMode !== 'canny' && settings.displayMode !== 'shaded') settings.displayMode = 'shaded';
+  // Always boot into live shaded — Canny is an explicit freeze action, not a restore state
+  settings.displayMode = 'shaded';
 }
 function saveSettings() {
   try { localStorage.setItem('sc-settings', JSON.stringify(settings)); } catch (e) { console.warn(e); }
@@ -360,9 +361,55 @@ function buildGrid(mm) {
   gridMmBuilt = mm;
 }
 
-const boxHelper = new THREE.BoxHelper(undefined, 0xff7a45);
-boxHelper.visible = false;
-scene.add(boxHelper);
+// Selection highlights (one orange box per selected object)
+const selectionHelpers = new Map(); // obj -> BoxHelper
+function ensureHelper(obj) {
+  let h = selectionHelpers.get(obj);
+  if (!h) {
+    h = new THREE.BoxHelper(obj, 0xff7a45);
+    h.visible = false;
+    scene.add(h);
+    selectionHelpers.set(obj, h);
+  }
+  return h;
+}
+function disposeHelper(obj) {
+  const h = selectionHelpers.get(obj);
+  if (!h) return;
+  scene.remove(h);
+  h.geometry?.dispose?.();
+  h.material?.dispose?.();
+  selectionHelpers.delete(obj);
+}
+function updateSelectionHelpers() {
+  const keep = new Set(selection);
+  for (const [obj, h] of [...selectionHelpers]) {
+    if (!keep.has(obj) || !obj.parent) {
+      disposeHelper(obj);
+      continue;
+    }
+    const show = obj.visible;
+    h.visible = show;
+    if (show) {
+      h.setFromObject(obj);
+      h.update();
+    }
+  }
+  for (const obj of selection) {
+    if (obj.visible) {
+      const h = ensureHelper(obj);
+      h.visible = true;
+      h.setFromObject(obj);
+      h.update();
+    }
+  }
+}
+
+// Multi-select gizmo pivot (used when 2+ objects are selected)
+const selectionPivot = new THREE.Object3D();
+selectionPivot.name = '__selectionPivot';
+selectionPivot.visible = false;
+scene.add(selectionPivot);
 
 const tc = new TransformControls(camera, renderer.domElement);
 const tcHelper = typeof tc.getHelper === 'function' ? tc.getHelper() : tc; // r169+ vs older
@@ -374,24 +421,103 @@ let dragStart = null;
 tc.addEventListener('dragging-changed', (e) => {
   orbit.enabled = !e.value;
   if (e.value) {
-    dragStart = selected
-      ? { obj: selected, pos: selected.position.clone(), rot: selected.rotation.clone(), scale: selected.scale.clone() }
-      : null;
+    if (selection.length > 1) {
+      selectionPivot.updateMatrixWorld(true);
+      dragStart = {
+        mode: 'multi',
+        pivotMatrix: selectionPivot.matrixWorld.clone(),
+        items: selection.map((obj) => ({
+          obj,
+          pos: obj.position.clone(),
+          rot: obj.rotation.clone(),
+          scale: obj.scale.clone(),
+          matrix: obj.matrixWorld.clone(),
+        })),
+      };
+    } else if (selected) {
+      dragStart = {
+        mode: 'single',
+        obj: selected,
+        pos: selected.position.clone(),
+        rot: selected.rotation.clone(),
+        scale: selected.scale.clone(),
+      };
+    } else {
+      dragStart = null;
+    }
   } else if (dragStart) {
-    const { obj, pos, rot, scale } = dragStart;
+    const ds = dragStart;
     dragStart = null;
-    const posAfter = obj.position.clone(), rotAfter = obj.rotation.clone(), scaleAfter = obj.scale.clone();
-    if (!pos.equals(posAfter) || !rot.equals(rotAfter) || !scale.equals(scaleAfter)) {
-      pushHistory({
-        label: `transform ${obj.name}`,
-        undo: () => { obj.position.copy(pos); obj.rotation.copy(rot); obj.scale.copy(scale); refreshAfter(obj); },
-        redo: () => { obj.position.copy(posAfter); obj.rotation.copy(rotAfter); obj.scale.copy(scaleAfter); refreshAfter(obj); },
-      });
+    if (ds.mode === 'single') {
+      const { obj, pos, rot, scale } = ds;
+      const posAfter = obj.position.clone(), rotAfter = obj.rotation.clone(), scaleAfter = obj.scale.clone();
+      if (!pos.equals(posAfter) || !rot.equals(rotAfter) || !scale.equals(scaleAfter)) {
+        pushHistory({
+          label: `transform ${obj.name}`,
+          undo: () => { obj.position.copy(pos); obj.rotation.copy(rot); obj.scale.copy(scale); refreshAfter(obj); },
+          redo: () => { obj.position.copy(posAfter); obj.rotation.copy(rotAfter); obj.scale.copy(scaleAfter); refreshAfter(obj); },
+        });
+      }
+    } else if (ds.mode === 'multi') {
+      const before = ds.items.map((it) => ({
+        obj: it.obj,
+        pos: it.pos.clone(),
+        rot: it.rot.clone(),
+        scale: it.scale.clone(),
+      }));
+      const after = ds.items.map((it) => ({
+        obj: it.obj,
+        pos: it.obj.position.clone(),
+        rot: it.obj.rotation.clone(),
+        scale: it.obj.scale.clone(),
+      }));
+      const changed = before.some((b, i) =>
+        !b.pos.equals(after[i].pos) || !b.rot.equals(after[i].rot) || !b.scale.equals(after[i].scale)
+      );
+      if (changed) {
+        const apply = (list) => {
+          for (const it of list) {
+            it.obj.position.copy(it.pos);
+            it.obj.rotation.copy(it.rot);
+            it.obj.scale.copy(it.scale);
+            it.obj.updateMatrixWorld(true);
+          }
+          syncSelectionGizmo();
+          updateSelectionHelpers();
+          updateDimsFields();
+          refreshOutliner();
+        };
+        pushHistory({
+          label: `transform ${before.length} objects`,
+          undo: () => apply(before),
+          redo: () => apply(after),
+        });
+      }
+      // Re-center pivot after multi transform so next drag is clean
+      syncSelectionGizmo();
     }
   }
 });
 tc.addEventListener('objectChange', () => {
-  boxHelper.update();
+  if (dragStart?.mode === 'multi') {
+    // Apply pivot delta (from drag start) to every selected object
+    selectionPivot.updateMatrixWorld(true);
+    const inv0 = dragStart.pivotMatrix.clone().invert();
+    const delta = new THREE.Matrix4().multiplyMatrices(selectionPivot.matrixWorld, inv0);
+    const _q = new THREE.Quaternion();
+    const _p = new THREE.Vector3();
+    const _s = new THREE.Vector3();
+    const _m = new THREE.Matrix4();
+    for (const it of dragStart.items) {
+      _m.copy(it.matrix).premultiply(delta);
+      _m.decompose(_p, _q, _s);
+      it.obj.position.copy(_p);
+      it.obj.quaternion.copy(_q);
+      it.obj.scale.copy(_s);
+      it.obj.updateMatrixWorld(true);
+    }
+  }
+  updateSelectionHelpers();
   updateDimsFields();
 });
 
@@ -405,66 +531,407 @@ function setSunAzimuth(deg) {
   sun.position.set(Math.cos(az) * Math.cos(el) * r, Math.sin(el) * r, Math.sin(az) * Math.cos(el) * r);
 }
 
+// Canny freeze state (declared early — applySettings / boot reference these)
+let cannyFrozen = false;
+let cannyGenerating = false;
+let cannyFreezeBlob = null;
+let orbitWasEnabled = true;
+let cvReady = null;
+/** While Shift is held during rotate mode → snap every 5°. */
+let shiftRotSnapActive = false;
+
+function applyShiftRotSnap(on) {
+  shiftRotSnapActive = !!on;
+  if (on) {
+    tc.setRotationSnap(THREE.MathUtils.degToRad(5));
+  } else {
+    tc.setRotationSnap(+settings.rotSnap > 0 ? THREE.MathUtils.degToRad(+settings.rotSnap) : null);
+  }
+}
+
 function applySettings() {
   bgColor.set(settings.bg);
   ambient.intensity = +settings.ambient;
   sun.intensity = +settings.sun;
   setSunAzimuth(+settings.sunAz);
   sun.castShadow = !!settings.shadows;
-  ground.visible = !!settings.shadows && settings.displayMode !== 'canny';
+  ground.visible = !!settings.shadows && !cannyFrozen;
   buildGrid(+settings.gridMm);
-  grid.visible = !!settings.grid && settings.displayMode !== 'canny';
+  grid.visible = !!settings.grid && !cannyFrozen;
   tc.setTranslationSnap(+settings.snapMm > 0 ? +settings.snapMm / 1000 : null);
-  tc.setRotationSnap(+settings.rotSnap > 0 ? THREE.MathUtils.degToRad(+settings.rotSnap) : null);
-  syncDisplayModeUI();
+  // Base rotation snap from settings; Shift while dragging forces 5° (see key handlers)
+  if (!shiftRotSnapActive) {
+    tc.setRotationSnap(+settings.rotSnap > 0 ? THREE.MathUtils.degToRad(+settings.rotSnap) : null);
+  }
+  if (typeof syncDisplayModeUI === 'function') syncDisplayModeUI();
 }
 
 /* ------------------------------------------------------------------ */
 /* Display modes (Shaded / Canny) — shared by viewport + PNG + Weavy  */
 /* ------------------------------------------------------------------ */
-const cannyMatSolid = new THREE.MeshBasicMaterial({ color: 0x000000, side: THREE.DoubleSide });
-// Outer contour via back-face expand along normals (classic inverted-hull outline)
-const cannyMatEdge = new THREE.MeshBasicMaterial({
-  color: 0xffffff,
-  side: THREE.BackSide,
-  depthWrite: false,
-  depthTest: true,
-});
-cannyMatEdge.onBeforeCompile = (shader) => {
-  shader.uniforms.uOutline = { value: 0.014 }; // ~14 mm world expand
-  shader.vertexShader = `uniform float uOutline;\n${shader.vertexShader}`.replace(
-    '#include <begin_vertex>',
-    `#include <begin_vertex>
-     transformed += normalize( objectNormal ) * uOutline;`
-  );
+// Canny = screen-space edge detect on normals + depth.
+// NEVER mutates mesh.material (keeps textures in Shaded mode).
+// Lines: silhouette, normal creases, AND depth steps (e.g. box sitting on a bed).
+
+const cannyNormalMat = new THREE.MeshNormalMaterial({ side: THREE.DoubleSide });
+const cannyEdgeUniforms = {
+  tNormal: { value: null },
+  tDepth: { value: null },
+  uResolution: { value: new THREE.Vector2(1, 1) },
+  // Back to thinner pre-“20%” look (~0.12); depth kept stricter to avoid white wedges
+  uNormalThresh: { value: 0.12 },
+  uDepthThresh: { value: 0.012 },
+  uCameraNear: { value: 0.01 },
+  uCameraFar: { value: 2000 },
 };
-cannyMatEdge.customProgramCacheKey = () => 'canny-outline-v1';
+const cannyEdgeMat = new THREE.ShaderMaterial({
+  uniforms: cannyEdgeUniforms,
+  toneMapped: false,
+  depthTest: false,
+  depthWrite: false,
+  vertexShader: /* glsl */ `
+    varying vec2 vUv;
+    void main() {
+      vUv = uv;
+      gl_Position = vec4(position.xy, 0.0, 1.0);
+    }
+  `,
+  fragmentShader: /* glsl */ `
+    precision highp float;
+    uniform sampler2D tNormal;
+    uniform sampler2D tDepth;
+    uniform vec2 uResolution;
+    uniform float uNormalThresh;
+    uniform float uDepthThresh;
+    uniform float uCameraNear;
+    uniform float uCameraFar;
+    varying vec2 vUv;
+
+    vec3 readN(vec2 uv) {
+      vec4 c = texture2D(tNormal, uv);
+      if (length(c.rgb) < 0.004) return vec3(0.0);
+      return normalize(c.rgb * 2.0 - 1.0);
+    }
+
+    float readDepthLin(vec2 uv) {
+      float z = texture2D(tDepth, uv).x;
+      // cleared / sky depth → treat as far
+      if (z >= 0.9999) return uCameraFar;
+      float n = uCameraNear;
+      float f = uCameraFar;
+      float zNdc = z * 2.0 - 1.0;
+      return (2.0 * n * f) / (f + n - zNdc * (f - n));
+    }
+
+    float nDelta(vec3 a, vec3 b) {
+      return 1.0 - clamp(dot(a, b), -1.0, 1.0);
+    }
+
+    // Relative depth jump; ignores empty (far) samples so sky doesn't trigger walls
+    float dDelta(float za, float zb, bool emptyA, bool emptyB) {
+      if (emptyA || emptyB) return 0.0;
+      float mid = max(min(za, zb), 1e-3);
+      return abs(za - zb) / mid;
+    }
+
+    void main() {
+      vec2 px = 1.0 / uResolution;
+
+      // 4-neighbor only (1 px) → thin CAD-like lines, no filled wedges
+      vec2 oL = vec2(-px.x, 0.0);
+      vec2 oR = vec2( px.x, 0.0);
+      vec2 oD = vec2(0.0, -px.y);
+      vec2 oU = vec2(0.0,  px.y);
+
+      vec3 n0 = readN(vUv);
+      vec3 nL = readN(vUv + oL);
+      vec3 nR = readN(vUv + oR);
+      vec3 nD = readN(vUv + oD);
+      vec3 nU = readN(vUv + oU);
+
+      bool e0 = length(n0) < 0.01;
+      bool eL = length(nL) < 0.01;
+      bool eR = length(nR) < 0.01;
+      bool eD = length(nD) < 0.01;
+      bool eU = length(nU) < 0.01;
+
+      float z0 = e0 ? uCameraFar : readDepthLin(vUv);
+      float zL = eL ? uCameraFar : readDepthLin(vUv + oL);
+      float zR = eR ? uCameraFar : readDepthLin(vUv + oR);
+      float zD = eD ? uCameraFar : readDepthLin(vUv + oD);
+      float zU = eU ? uCameraFar : readDepthLin(vUv + oU);
+
+      // ---- Silhouette: object next to empty — draw only on the object pixel (1 px thin)
+      float sil = 0.0;
+      if (!e0 && (eL || eR || eD || eU)) sil = 1.0;
+
+      // ---- Crease strength on the 4 axes
+      float cL = (!e0 && !eL) ? nDelta(n0, nL) : 0.0;
+      float cR = (!e0 && !eR) ? nDelta(n0, nR) : 0.0;
+      float cD = (!e0 && !eD) ? nDelta(n0, nD) : 0.0;
+      float cU = (!e0 && !eU) ? nDelta(n0, nU) : 0.0;
+      float cH = max(cL, cR);
+      float cV = max(cD, cU);
+      float crease = max(cH, cV);
+
+      // ---- Depth discontinuity (box-on-bed etc.) — only between two solid surfaces
+      float dL = dDelta(z0, zL, e0, eL);
+      float dR = dDelta(z0, zR, e0, eR);
+      float dD = dDelta(z0, zD, e0, eD);
+      float dU = dDelta(z0, zU, e0, eU);
+      float dH = max(dL, dR);
+      float dV = max(dD, dU);
+      float depthE = max(dH, dV);
+
+      // Non-max suppression: keep only the peak pixel along the stronger axis
+      // → prevents thick white bands / wedges at wall·ceiling corners
+      float edge = 0.0;
+      if (sil > 0.5) {
+        edge = 1.0;
+      } else if (!e0 && crease > uNormalThresh) {
+        bool peakH = cH >= cV && cH >= cL - 1e-6 && cH >= cR - 1e-6;
+        bool peakV = cV >  cH && cV >= cD - 1e-6 && cV >= cU - 1e-6;
+        if (peakH || peakV) edge = 1.0;
+      } else if (!e0 && depthE > uDepthThresh) {
+        // Depth edges only when normals are fairly similar (object sitting on another
+        // surface), not at sharp architectural corners (those are already creases).
+        float nJump = crease;
+        if (nJump < uNormalThresh * 0.85) {
+          bool peakH = dH >= dV && dH >= dL - 1e-6 && dH >= dR - 1e-6;
+          bool peakV = dV >  dH && dV >= dD - 1e-6 && dV >= dU - 1e-6;
+          if (peakH || peakV) edge = 1.0;
+        }
+      }
+
+      gl_FragColor = vec4(vec3(edge), 1.0);
+    }
+  `,
+});
+const cannyQuad = new THREE.Mesh(new THREE.PlaneGeometry(2, 2), cannyEdgeMat);
+cannyQuad.frustumCulled = false;
+const cannyScene = new THREE.Scene();
+cannyScene.add(cannyQuad);
+const cannyCam = new THREE.OrthographicCamera(-1, 1, 1, -1, 0, 1);
+
+let cannyRT = null;
+function ensureCannyRT(w, h) {
+  const tw = Math.max(1, Math.floor(w));
+  const th = Math.max(1, Math.floor(h));
+  if (cannyRT && cannyRT.width === tw && cannyRT.height === th) return cannyRT;
+  if (cannyRT) {
+    cannyRT.depthTexture?.dispose?.();
+    cannyRT.dispose();
+    cannyRT = null;
+  }
+  const depthTex = new THREE.DepthTexture(tw, th);
+  depthTex.type = THREE.UnsignedIntType;
+  depthTex.minFilter = THREE.NearestFilter;
+  depthTex.magFilter = THREE.NearestFilter;
+  cannyRT = new THREE.WebGLRenderTarget(tw, th, {
+    minFilter: THREE.NearestFilter,
+    magFilter: THREE.NearestFilter,
+    type: THREE.UnsignedByteType,
+    format: THREE.RGBAFormat,
+    depthBuffer: true,
+    stencilBuffer: false,
+    depthTexture: depthTex,
+  });
+  cannyEdgeUniforms.tNormal.value = cannyRT.texture;
+  cannyEdgeUniforms.tDepth.value = depthTex;
+  cannyEdgeUniforms.uResolution.value.set(tw, th);
+  return cannyRT;
+}
 
 function isCanny() {
   return settings.displayMode === 'canny';
 }
 
+const cannyFreezeEl = $('cannyFreeze');
+const cannyBusyEl = $('cannyBusy');
+
 function syncDisplayModeUI() {
   root.querySelectorAll('[data-display]').forEach((b) => {
     b.classList.toggle('active', b.dataset.display === settings.displayMode);
   });
+  // Disable transform tools while frozen
+  root.querySelectorAll('[data-mode], #btnSpace, [data-view], #btnFocus').forEach((b) => {
+    if (!b) return;
+    b.disabled = cannyFrozen || cannyGenerating;
+  });
 }
 
-function setDisplayMode(mode) {
-  if (mode !== 'shaded' && mode !== 'canny') return;
-  if (settings.displayMode === mode) return;
-  settings.displayMode = mode;
-  saveSettings();
-  applySettings();
-  toast(mode === 'canny'
-    ? 'Canny mode — black + white outer edges (Screenshot & Weavy use this too)'
-    : 'Shaded mode', 'info', 2500);
+/** Block orbit / gizmo / picking while Canny freeze is up (option a). */
+function setCannyInteractionLocked(lock) {
+  if (lock) {
+    orbitWasEnabled = orbit.enabled;
+    orbit.enabled = false;
+    tc.enabled = false;
+    tcHelper.visible = false;
+    viewport.classList.add('canny-frozen');
+    if (cannyFreezeEl) {
+      cannyFreezeEl.hidden = false;
+      cannyFreezeEl.setAttribute('aria-hidden', 'false');
+    }
+  } else {
+    orbit.enabled = orbitWasEnabled;
+    tc.enabled = true;
+    viewport.classList.remove('canny-frozen');
+    if (cannyFreezeEl) {
+      cannyFreezeEl.hidden = true;
+      cannyFreezeEl.setAttribute('aria-hidden', 'true');
+      const ctx = cannyFreezeEl.getContext('2d');
+      if (ctx) ctx.clearRect(0, 0, cannyFreezeEl.width, cannyFreezeEl.height);
+    }
+    cannyFrozen = false;
+    cannyFreezeBlob = null;
+    // restore gizmo if something is selected
+    syncSelectionGizmo();
+  }
+  syncDisplayModeUI();
+}
+
+function showCannyBusy(on, msg) {
+  cannyGenerating = !!on;
+  if (cannyBusyEl) {
+    cannyBusyEl.hidden = !on;
+    if (on && msg) cannyBusyEl.textContent = msg;
+  }
+  syncDisplayModeUI();
 }
 
 /**
- * Renders the current display mode into the WebGL renderer.
- * options.cleanShot: hide selection gizmo/box (screenshots / Weavy).
- * Both the live viewport and capturePngBlob go through this so modes stay in sync.
+ * Paint Canny result into the freeze overlay.
+ * Image is the EXACT export frame (e.g. 1:1 crop) letterboxed on black inside the viewport.
+ */
+function showCannyFreeze(srcCanvas) {
+  if (!cannyFreezeEl || !srcCanvas) return;
+  const vw = Math.max(1, viewport.clientWidth);
+  const vh = Math.max(1, viewport.clientHeight);
+  const dpr = Math.min(window.devicePixelRatio || 1, 2);
+  cannyFreezeEl.width = Math.round(vw * dpr);
+  cannyFreezeEl.height = Math.round(vh * dpr);
+  cannyFreezeEl.style.width = `${vw}px`;
+  cannyFreezeEl.style.height = `${vh}px`;
+  const ctx = cannyFreezeEl.getContext('2d');
+  ctx.setTransform(1, 0, 0, 1, 0, 0);
+  ctx.fillStyle = '#000';
+  ctx.fillRect(0, 0, cannyFreezeEl.width, cannyFreezeEl.height);
+
+  // Fit the aspect-cropped Canny image into the on-screen frame guide rect
+  const fr = frameRect(vw, vh);
+  const fx = fr.x * dpr, fy = fr.y * dpr, fw = fr.w * dpr, fh = fr.h * dpr;
+  // contain src into frame rect (src is already the correct aspect)
+  ctx.drawImage(srcCanvas, fx, fy, fw, fh);
+
+  cannyFrozen = true;
+  setCannyInteractionLocked(true);
+}
+
+/**
+ * Capture ONLY the export frame (aspect crop like 1:1 / 16:9) as a shaded image.
+ * Same framing as Screenshot / Transfer to Weavy — never the full raw viewport.
+ */
+function captureViewportShadedCanvas() {
+  const vw = Math.max(1, viewport.clientWidth);
+  const vh = Math.max(1, viewport.clientHeight);
+  const fr = frameRect(vw, vh);
+  // Use export resolution, but cap long edge for pure-JS Canny speed
+  let { w, h } = shotPixelSize();
+  const MAX = 1600;
+  const long = Math.max(w, h);
+  if (long > MAX) {
+    const s = MAX / long;
+    w = Math.max(1, Math.round(w * s));
+    h = Math.max(1, Math.round(h * s));
+  }
+
+  const prevPR = renderer.getPixelRatio();
+  const prevSize = renderer.getSize(new THREE.Vector2());
+  const prevAspect = camera.aspect;
+  const prevMode = settings.displayMode;
+
+  settings.displayMode = 'shaded';
+  // Crop camera to the frame guide (1:1 etc.) — identical to captureCanvas()
+  camera.aspect = vw / vh;
+  camera.setViewOffset(vw, vh, fr.x, fr.y, fr.w, fr.h);
+  camera.updateProjectionMatrix();
+  renderer.setPixelRatio(1);
+  renderer.setSize(w, h, false);
+  renderDisplay(camera, { cleanShot: true });
+
+  const out = document.createElement('canvas');
+  out.width = w;
+  out.height = h;
+  out.getContext('2d').drawImage(renderer.domElement, 0, 0);
+
+  settings.displayMode = prevMode;
+  camera.clearViewOffset();
+  camera.aspect = prevAspect;
+  camera.updateProjectionMatrix();
+  renderer.setPixelRatio(prevPR);
+  renderer.setSize(prevSize.x, prevSize.y, false);
+  renderDisplay(camera);
+  return out;
+}
+
+/**
+ * Enter Canny: freeze current scene with OpenCV line art. Interaction blocked.
+ * Leave Canny: unlock and return to live shaded 3D.
+ */
+async function setDisplayMode(mode) {
+  if (mode !== 'shaded' && mode !== 'canny') return;
+  if (cannyGenerating) return;
+
+  if (mode === 'shaded') {
+    settings.displayMode = 'shaded';
+    saveSettings();
+    setCannyInteractionLocked(false);
+    applySettings();
+    syncDisplayModeUI();
+    toast('Shaded mode — editing unlocked', 'info', 2200);
+    return;
+  }
+
+  // --- Canny: static OpenCV freeze of the current viewport ---
+  if (settings.displayMode === 'canny' && cannyFrozen) {
+    // already frozen — keep it
+    syncDisplayModeUI();
+    return;
+  }
+
+  showCannyBusy(true, 'Capturing view…');
+  try {
+    // Let the busy overlay paint before sync capture / edge work
+    await new Promise((r) => requestAnimationFrame(() => requestAnimationFrame(r)));
+    const shaded = captureViewportShadedCanvas();
+    showCannyBusy(true, 'Detecting edges…');
+    await new Promise((r) => requestAnimationFrame(() => requestAnimationFrame(r)));
+    // Fast local pure-JS Canny (no WASM/CDN hang). Yield once so UI stays responsive.
+    await new Promise((r) => setTimeout(r, 0));
+    const edged = jsCannyCanvas(shaded);
+    cannyFreezeBlob = await new Promise((res) => edged.toBlob((b) => res(b), 'image/png'));
+    settings.displayMode = 'canny';
+    saveSettings();
+    applySettings();
+    showCannyFreeze(edged);
+    toast('Canny frozen — orbit/edit locked. Switch to Shaded to unlock.', 'ok', 4000);
+  } catch (e) {
+    console.error(e);
+    settings.displayMode = 'shaded';
+    saveSettings();
+    setCannyInteractionLocked(false);
+    applySettings();
+    toast(`Canny failed: ${e.message || e}`, 'error', 6000);
+  } finally {
+    showCannyBusy(false);
+    syncDisplayModeUI();
+  }
+}
+
+/**
+ * Live viewport + shaded capture path. Always shaded materials.
+ * (Canny is a static overlay, not a realtime GL pass.)
+ * options.cleanShot: hide selection gizmo/box.
  */
 function renderDisplay(cam, options = {}) {
   const cleanShot = !!options.cleanShot;
@@ -472,11 +939,13 @@ function renderDisplay(cam, options = {}) {
     bg: scene.background,
     grid: grid ? grid.visible : false,
     ground: ground.visible,
-    box: boxHelper.visible,
+    helpers: [...selectionHelpers.values()].map((h) => [h, h.visible]),
     tc: tcHelper.visible,
-    ambient: ambient.intensity,
-    sun: sun.intensity,
+    override: scene.overrideMaterial,
     tone: renderer.toneMapping,
+    outputCS: renderer.outputColorSpace,
+    autoClear: renderer.autoClear,
+    target: renderer.getRenderTarget(),
     clearColor: new THREE.Color(),
     clearAlpha: renderer.getClearAlpha(),
   };
@@ -484,64 +953,34 @@ function renderDisplay(cam, options = {}) {
 
   if (cleanShot) {
     tcHelper.visible = false;
-    boxHelper.visible = false;
+    selectionHelpers.forEach((h) => { h.visible = false; });
   }
 
-  if (isCanny()) {
-    // Canny / line-art: black field + white outer silhouette only
+  scene.overrideMaterial = null;
+  renderer.toneMapping = THREE.ACESFilmicToneMapping;
+  renderer.outputColorSpace = THREE.SRGBColorSpace;
+  if (settings.transparent && cleanShot) {
     scene.background = null;
-    renderer.setClearColor(0x000000, 1);
-    renderer.toneMapping = THREE.NoToneMapping; // keep pure #fff edges
-    if (grid) grid.visible = false;
-    ground.visible = false;
-    ambient.intensity = 0;
-    sun.intensity = 0;
-    // Hide selection box in live Canny (gizmo still usable for positioning)
-    if (!cleanShot) boxHelper.visible = false;
-
-    const overrides = []; // [mesh, originalMaterial]
-    objectsRoot.traverse((o) => {
-      if (!o.isMesh || !o.visible) return;
-      overrides.push([o, o.material]);
-      o.material = cannyMatSolid;
-    });
-
-    // Pass 1 — black solid fill (writes depth)
-    renderer.autoClear = true;
-    renderer.render(scene, cam);
-
-    // Pass 2 — white inverted hull (back faces expanded along normals).
-    // Do NOT clear depth: only the rim past the silhouette stays visible.
-    overrides.forEach(([o]) => { o.material = cannyMatEdge; });
-    renderer.autoClear = false;
-    renderer.render(scene, cam);
-
-    overrides.forEach(([o, m]) => { o.material = m; });
-    renderer.autoClear = true;
+    renderer.setClearColor(0x000000, 0);
   } else {
-    // Shaded
-    renderer.toneMapping = THREE.ACESFilmicToneMapping;
-    if (settings.transparent && cleanShot) {
-      scene.background = null;
-      renderer.setClearColor(0x000000, 0);
-    } else {
-      scene.background = bgColor;
-      renderer.setClearColor(bgColor, 1);
-    }
-    if (grid) grid.visible = cleanShot ? (!!settings.grid && !!settings.gridInShot) : (!!settings.grid);
-    ground.visible = !!settings.shadows;
-    renderer.render(scene, cam);
+    scene.background = bgColor;
+    renderer.setClearColor(bgColor, 1);
   }
+  if (grid) grid.visible = cleanShot ? (!!settings.grid && !!settings.gridInShot) : (!!settings.grid && !cannyFrozen);
+  ground.visible = !!settings.shadows && !cannyFrozen;
+  renderer.autoClear = true;
+  renderer.render(scene, cam);
 
-  // restore non-material scene state (materials already restored above)
   scene.background = prev.bg;
+  scene.overrideMaterial = prev.override;
   if (grid) grid.visible = prev.grid;
   ground.visible = prev.ground;
-  boxHelper.visible = prev.box;
+  if (prev.helpers) prev.helpers.forEach(([h, v]) => { h.visible = v; });
   tcHelper.visible = prev.tc;
-  ambient.intensity = prev.ambient;
-  sun.intensity = prev.sun;
   renderer.toneMapping = prev.tone;
+  renderer.outputColorSpace = prev.outputCS;
+  renderer.autoClear = prev.autoClear;
+  renderer.setRenderTarget(prev.target);
   renderer.setClearColor(prev.clearColor, prev.clearAlpha);
 }
 
@@ -637,14 +1076,63 @@ function drawFrameGuide(ctx, vw, vh) {
 }
 
 /* ------------------------------------------------------------------ */
-/* Objects                                                             */
+/* Objects + multi-select                                              */
 /* ------------------------------------------------------------------ */
-let selected = null;
+/** Ordered selection set. `selected` = primary (last added / properties target). */
+const selection = [];
+let selected = null; // === selection[selection.length - 1] || null
+
+function isSelected(obj) {
+  return selection.includes(obj);
+}
+
+function selectionBox() {
+  const box = new THREE.Box3();
+  for (const o of selection) {
+    if (o.visible) box.union(new THREE.Box3().setFromObject(o));
+  }
+  return box;
+}
+
+/** Place the gizmo on the right target: single object, or multi-select pivot at bounds center. */
+function syncSelectionGizmo() {
+  // detach first
+  tc.detach();
+  tcHelper.visible = false;
+  selectionPivot.visible = false;
+
+  const visible = selection.filter((o) => o && o.parent && o.visible);
+  if (!visible.length) return;
+
+  if (visible.length === 1) {
+    tc.attach(visible[0]);
+    tcHelper.visible = true;
+    return;
+  }
+
+  // Multi: gizmo on an empty pivot at the combined bounding-box center
+  const box = new THREE.Box3();
+  for (const o of visible) box.union(new THREE.Box3().setFromObject(o));
+  if (box.isEmpty()) return;
+  const c = box.getCenter(new THREE.Vector3());
+  selectionPivot.position.copy(c);
+  selectionPivot.rotation.set(0, 0, 0);
+  selectionPivot.scale.set(1, 1, 1);
+  selectionPivot.updateMatrixWorld(true);
+  selectionPivot.visible = true;
+  tc.attach(selectionPivot);
+  tcHelper.visible = true;
+}
 
 /** Refresh UI after an object changed (used by undo/redo). */
 function refreshAfter(obj) {
   obj.updateMatrixWorld(true);
-  if (obj === selected) { boxHelper.update(); updateDimsFields(); updateObjectPanel(); }
+  if (isSelected(obj)) {
+    updateSelectionHelpers();
+    updateDimsFields();
+    updateObjectPanel();
+    syncSelectionGizmo();
+  }
   refreshOutliner();
 }
 
@@ -677,12 +1165,12 @@ function registerObject(obj, name) {
     if (o.isMesh) { o.castShadow = true; o.receiveShadow = true; }
   });
   obj.position.set(orbit.target.x, -box.min.y, orbit.target.z); // sit on the ground at view centre
-  const prevSelected = selected;
+  const prevSelection = selection.slice();
   objectsRoot.add(obj);
   select(obj);
   pushHistory({
     label: `add ${obj.name}`,
-    undo: () => { objectsRoot.remove(obj); select(prevSelected && prevSelected.parent ? prevSelected : null); },
+    undo: () => { objectsRoot.remove(obj); setSelection(prevSelection.filter((o) => o.parent)); },
     redo: () => { objectsRoot.add(obj); select(obj); },
   });
   return obj;
@@ -743,37 +1231,64 @@ async function importFiles(fileList) {
   }
 }
 
-function duplicateSelected() {
-  if (!selected) return;
-  const copy = selected.clone(true);
+function cloneObjectDeep(src) {
+  const copy = src.clone(true);
   copy.traverse((o) => {
     if (o.isMesh) o.material = Array.isArray(o.material) ? o.material.map((m) => m.clone()) : o.material.clone();
   });
   copy.userData.sid = newId();
-  copy.name = uniqueName(selected.name);
-  const w = getBaseSize(selected).x * Math.abs(selected.scale.x);
-  copy.position.x += w + 0.1; // next to the original, 100 mm gap
-  const prevSelected = selected;
-  objectsRoot.add(copy);
-  select(copy);
+  copy.name = uniqueName(src.name);
+  return copy;
+}
+
+function duplicateSelected() {
+  if (!selection.length) return;
+  const sources = selection.slice();
+  const copies = sources.map((src) => {
+    const copy = cloneObjectDeep(src);
+    const w = getBaseSize(src).x * Math.abs(src.scale.x);
+    copy.position.x += w + 0.1;
+    objectsRoot.add(copy);
+    return copy;
+  });
+  setSelection(copies);
   pushHistory({
-    label: `duplicate ${prevSelected.name}`,
-    undo: () => { objectsRoot.remove(copy); select(prevSelected && prevSelected.parent ? prevSelected : null); },
-    redo: () => { objectsRoot.add(copy); select(copy); },
+    label: copies.length === 1 ? `duplicate ${sources[0].name}` : `duplicate ${copies.length} objects`,
+    undo: () => {
+      copies.forEach((c) => objectsRoot.remove(c));
+      setSelection(sources.filter((o) => o.parent));
+    },
+    redo: () => {
+      copies.forEach((c) => { if (!c.parent) objectsRoot.add(c); });
+      setSelection(copies);
+    },
   });
 }
 
 function deleteSelected() {
-  if (!selected) return;
-  const obj = selected;
-  const index = objectsRoot.children.indexOf(obj);
-  select(null);
-  objectsRoot.remove(obj);
+  if (!selection.length) return;
+  const items = selection.map((obj) => ({
+    obj,
+    index: objectsRoot.children.indexOf(obj),
+  })).sort((a, b) => a.index - b.index);
+  const prev = selection.slice();
+  setSelection([]);
+  items.forEach(({ obj }) => objectsRoot.remove(obj));
   refreshOutliner();
   pushHistory({
-    label: `delete ${obj.name}`,
-    undo: () => { objectsRoot.add(obj); moveToIndex(obj, index); select(obj); },
-    redo: () => { select(null); objectsRoot.remove(obj); refreshOutliner(); },
+    label: items.length === 1 ? `delete ${items[0].obj.name}` : `delete ${items.length} objects`,
+    undo: () => {
+      items.forEach(({ obj, index }) => {
+        objectsRoot.add(obj);
+        moveToIndex(obj, index);
+      });
+      setSelection(prev);
+    },
+    redo: () => {
+      setSelection([]);
+      items.forEach(({ obj }) => objectsRoot.remove(obj));
+      refreshOutliner();
+    },
   });
 }
 
@@ -788,8 +1303,12 @@ function moveToIndex(obj, index) {
 
 function setVisible(obj, v) {
   obj.visible = v;
-  if (obj === selected) select(obj);
-  else refreshOutliner();
+  if (isSelected(obj)) {
+    // Drop hidden objs from multi-select gizmo, keep set otherwise
+    syncSelectionGizmo();
+    updateSelectionHelpers();
+  }
+  refreshOutliner();
 }
 function toggleVisible(obj) {
   const before = obj.visible;
@@ -798,6 +1317,20 @@ function toggleVisible(obj) {
     label: `${before ? 'hide' : 'show'} ${obj.name}`,
     undo: () => setVisible(obj, before),
     redo: () => setVisible(obj, !before),
+  });
+}
+/** Hide/show every currently selected object in one undo step. */
+function toggleVisibleSelection() {
+  const targets = selection.length ? selection.slice() : (selected ? [selected] : []);
+  if (!targets.length) return;
+  const before = targets.map((o) => o.visible);
+  // If any visible → hide all; if all hidden → show all
+  const anyVis = before.some(Boolean);
+  targets.forEach((o) => setVisible(o, !anyVis));
+  pushHistory({
+    label: `${anyVis ? 'hide' : 'show'} ${targets.length} object(s)`,
+    undo: () => targets.forEach((o, i) => setVisible(o, before[i])),
+    redo: () => targets.forEach((o) => setVisible(o, !anyVis)),
   });
 }
 
@@ -809,18 +1342,40 @@ function renameObject(obj, newName) {
   pushHistory({ label: `rename ${oldName}`, undo: () => apply(oldName), redo: () => apply(newName) });
 }
 
-/** Selecting nothing (or a hidden object) hides the gizmo AND the orange selection box. */
-function select(obj) {
-  selected = obj || null;
-  const show = !!selected && selected.visible;
-  if (show) tc.attach(selected);
-  else tc.detach();
-  tcHelper.visible = show;
-  boxHelper.visible = show;
-  if (show) boxHelper.setFromObject(selected);
+/** Replace the whole selection (single click / Esc / after add). */
+function setSelection(objs) {
+  if (cannyFrozen || cannyGenerating) return; // selection locked during Canny freeze
+  const next = [];
+  const seen = new Set();
+  for (const o of objs || []) {
+    if (!o || !o.parent || seen.has(o)) continue;
+    seen.add(o);
+    next.push(o);
+  }
+  selection.length = 0;
+  selection.push(...next);
+  selected = selection.length ? selection[selection.length - 1] : null;
+  syncSelectionGizmo();
+  updateSelectionHelpers();
   refreshOutliner();
   updateObjectPanel();
   updateDimsFields();
+  $('btnDup').disabled = $('btnDel').disabled = !selection.length;
+}
+
+/** Single-select (click without Ctrl). */
+function select(obj) {
+  setSelection(obj ? [obj] : []);
+}
+
+/** Ctrl/Cmd click: toggle membership; becomes primary if added. */
+function toggleSelect(obj) {
+  if (!obj) return;
+  if (isSelected(obj)) {
+    setSelection(selection.filter((o) => o !== obj));
+  } else {
+    setSelection([...selection, obj]);
+  }
 }
 
 /* ------------------------------------------------------------------ */
@@ -838,7 +1393,8 @@ function refreshOutliner() {
   }
   for (const obj of objectsRoot.children) {
     const li = document.createElement('li');
-    if (obj === selected) li.classList.add('selected');
+    if (isSelected(obj)) li.classList.add('selected');
+    if (obj === selected && selection.length > 1) li.classList.add('primary');
     if (!obj.visible) li.classList.add('hidden-obj');
 
     const eye = document.createElement('button');
@@ -851,15 +1407,22 @@ function refreshOutliner() {
     const nm = document.createElement('span');
     nm.className = 'nm';
     nm.textContent = obj.name;
-    nm.title = 'Double-click to rename';
+    nm.title = 'Double-click to rename · Ctrl+click multi-select';
     nm.addEventListener('dblclick', (e) => { e.stopPropagation(); startRename(li, nm, obj); });
 
     li.append(eye, nm);
-    li.addEventListener('click', () => select(obj));
+    li.addEventListener('click', (e) => {
+      if (e.ctrlKey || e.metaKey) toggleSelect(obj);
+      else select(obj);
+    });
     ul.appendChild(li);
   }
   updateSceneBounds();
-  $('btnDup').disabled = $('btnDel').disabled = !selected;
+  $('btnDup').disabled = $('btnDel').disabled = !selection.length;
+  const countEl = $('objCount');
+  if (countEl && selection.length > 1) {
+    countEl.textContent = `${objectsRoot.children.length} · ${selection.length} sel`;
+  }
 }
 
 function startRename(li, nm, obj) {
@@ -975,9 +1538,11 @@ function setVal(el, v) {
 }
 
 function updateDimsFields() {
+  const multi = selection.length > 1;
   const has = !!selected;
   $('dimsEmpty').hidden = has;
   $('btnResetScale').disabled = $('btnGround').disabled = !has;
+  // Size only makes sense for a single primary object
   if (!has) {
     allDimInputs.forEach((el) => { el.disabled = true; el.value = ''; });
     updateSceneBounds();
@@ -985,9 +1550,16 @@ function updateDimsFields() {
   }
   const base = getBaseSize(selected);
   for (const ax of ['x', 'y', 'z']) {
-    const flat = base[ax] < EPS; // e.g. a plane has no height
-    SIZE[ax].disabled = flat;
-    setVal(SIZE[ax], flat ? '0' : fmt(base[ax] * Math.abs(selected.scale[ax]) * 1000));
+    const flat = base[ax] < EPS;
+    SIZE[ax].disabled = multi || flat; // multi-select: size edits target primary only via lock off path still ok, keep enabled if single
+    if (multi) {
+      // Show primary's values; POS/ROT apply as DELTA to the whole set when typed
+      SIZE[ax].disabled = true;
+      setVal(SIZE[ax], '—');
+    } else {
+      SIZE[ax].disabled = flat;
+      setVal(SIZE[ax], flat ? '0' : fmt(base[ax] * Math.abs(selected.scale[ax]) * 1000));
+    }
     POS[ax].disabled = ROT[ax].disabled = false;
     setVal(POS[ax], fmt(selected.position[ax] * 1000));
     setVal(ROT[ax], fmt(THREE.MathUtils.radToDeg(selected.rotation[ax])));
@@ -996,9 +1568,10 @@ function updateDimsFields() {
 }
 
 function afterEdit() {
-  if (!selected) return;
-  selected.updateMatrixWorld(true);
-  boxHelper.update();
+  if (!selection.length) return;
+  selection.forEach((o) => o.updateMatrixWorld(true));
+  updateSelectionHelpers();
+  if (selection.length > 1) syncSelectionGizmo();
   updateDimsFields();
 }
 
@@ -1007,7 +1580,7 @@ const readNum = (el) => {
   return Number.isFinite(v) ? v : null;
 };
 
-/** Smoothly tweens an object's position/rotation/scale, then records a single undo step. */
+/** Smoothly tweens one object's transform, then records undo. */
 function animateTransform(obj, targets, duration = 280) {
   const before = { pos: obj.position.clone(), rot: obj.rotation.clone(), scale: obj.scale.clone() };
   const { pos: toPos, rot: toRot, scale: toScale } = { ...before, ...targets };
@@ -1020,7 +1593,7 @@ function animateTransform(obj, targets, duration = 280) {
       THREE.MathUtils.lerp(fromRot.y, toRot.y, t),
       THREE.MathUtils.lerp(fromRot.z, toRot.z, t)
     );
-    if (obj === selected) afterEdit(); else obj.updateMatrixWorld(true);
+    if (isSelected(obj)) afterEdit(); else obj.updateMatrixWorld(true);
   }, () => {
     const after = { pos: toPos.clone(), rot: toRot.clone(), scale: toScale.clone() };
     pushHistory({
@@ -1028,12 +1601,88 @@ function animateTransform(obj, targets, duration = 280) {
       undo: () => { obj.position.copy(before.pos); obj.rotation.copy(before.rot); obj.scale.copy(before.scale); refreshAfter(obj); },
       redo: () => { obj.position.copy(after.pos); obj.rotation.copy(after.rot); obj.scale.copy(after.scale); refreshAfter(obj); },
     });
+    if (selection.length > 1) syncSelectionGizmo();
+  });
+}
+
+/**
+ * Apply a relative transform delta to EVERY selected object (multi-select Dimensions).
+ * POS field set to absolute mm for primary → other objects get the same mm delta.
+ * ROT field set to absolute degrees for primary → others get the same degree delta.
+ */
+function animateSelectionDelta(kind, ax, absoluteValue) {
+  if (!selection.length || !selected) return;
+  const items = selection.slice();
+  const before = items.map((o) => ({
+    obj: o,
+    pos: o.position.clone(),
+    rot: o.rotation.clone(),
+    scale: o.scale.clone(),
+  }));
+
+  let dPos = 0, dRot = 0;
+  if (kind === 'pos') {
+    // absoluteValue is metres for primary; delta = new - old
+    dPos = absoluteValue - selected.position[ax];
+  } else if (kind === 'rot') {
+    // absoluteValue is radians for primary
+    dRot = absoluteValue - selected.rotation[ax];
+  }
+
+  const afterTargets = items.map((o) => {
+    const pos = o.position.clone();
+    const rot = o.rotation.clone();
+    const scale = o.scale.clone();
+    if (kind === 'pos') pos[ax] += dPos;
+    if (kind === 'rot') rot[ax] += dRot;
+    return { obj: o, pos, rot, scale };
+  });
+
+  // simultaneous tween keyed by a shared id
+  const key = `multi-dim-${Date.now()}`;
+  const duration = 280;
+  const froms = before.map((b) => ({
+    pos: b.pos.clone(), rot: b.rot.clone(), scale: b.scale.clone(),
+  }));
+  tween(key, duration, (t) => {
+    afterTargets.forEach((tg, i) => {
+      const f = froms[i];
+      tg.obj.position.lerpVectors(f.pos, tg.pos, t);
+      tg.obj.scale.lerpVectors(f.scale, tg.scale, t);
+      tg.obj.rotation.set(
+        THREE.MathUtils.lerp(f.rot.x, tg.rot.x, t),
+        THREE.MathUtils.lerp(f.rot.y, tg.rot.y, t),
+        THREE.MathUtils.lerp(f.rot.z, tg.rot.z, t)
+      );
+      tg.obj.updateMatrixWorld(true);
+    });
+    updateSelectionHelpers();
+    updateDimsFields();
+  }, () => {
+    pushHistory({
+      label: `edit ${items.length} objects (${kind}${ax.toUpperCase()})`,
+      undo: () => {
+        before.forEach((b) => {
+          b.obj.position.copy(b.pos); b.obj.rotation.copy(b.rot); b.obj.scale.copy(b.scale);
+          b.obj.updateMatrixWorld(true);
+        });
+        syncSelectionGizmo(); updateSelectionHelpers(); updateDimsFields();
+      },
+      redo: () => {
+        afterTargets.forEach((tg) => {
+          tg.obj.position.copy(tg.pos); tg.obj.rotation.copy(tg.rot); tg.obj.scale.copy(tg.scale);
+          tg.obj.updateMatrixWorld(true);
+        });
+        syncSelectionGizmo(); updateSelectionHelpers(); updateDimsFields();
+      },
+    });
+    syncSelectionGizmo();
   });
 }
 
 for (const ax of ['x', 'y', 'z']) {
   on(SIZE[ax], 'change', () => {
-    if (!selected) return;
+    if (!selected || selection.length > 1) return updateDimsFields(); // size = primary only
     const mm = readNum(SIZE[ax]);
     const base = getBaseSize(selected)[ax];
     if (mm === null || mm <= 0 || base < EPS) { updateDimsFields(); return; }
@@ -1050,32 +1699,53 @@ for (const ax of ['x', 'y', 'z']) {
   on(POS[ax], 'change', () => {
     const mm = readNum(POS[ax]);
     if (!selected || mm === null) return updateDimsFields();
-    const targetPos = selected.position.clone();
-    targetPos[ax] = mm / 1000;
-    animateTransform(selected, { pos: targetPos });
+    const metres = mm / 1000;
+    if (selection.length > 1) {
+      // Same delta applied to every selected object (keeps relative layout)
+      animateSelectionDelta('pos', ax, metres);
+    } else {
+      const targetPos = selected.position.clone();
+      targetPos[ax] = metres;
+      animateTransform(selected, { pos: targetPos });
+    }
   });
   on(ROT[ax], 'change', () => {
     const deg = readNum(ROT[ax]);
     if (!selected || deg === null) return updateDimsFields();
-    const targetRot = selected.rotation.clone();
-    targetRot[ax] = THREE.MathUtils.degToRad(deg);
-    animateTransform(selected, { rot: targetRot });
+    const rad = THREE.MathUtils.degToRad(deg);
+    if (selection.length > 1) {
+      // Same rotation delta on every selected object
+      animateSelectionDelta('rot', ax, rad);
+    } else {
+      const targetRot = selected.rotation.clone();
+      targetRot[ax] = rad;
+      animateTransform(selected, { rot: targetRot });
+    }
   });
 }
 allDimInputs.forEach((el) => on(el, 'keydown', (e) => { if (e.key === 'Enter') el.blur(); }));
 
 on($('btnResetScale'), 'click', () => {
   if (!selected) return;
-  animateTransform(selected, { scale: new THREE.Vector3(1, 1, 1) });
+  if (selection.length > 1) {
+    // reset scale on all selected
+    selection.forEach((o) => animateTransform(o, { scale: new THREE.Vector3(1, 1, 1) }));
+  } else {
+    animateTransform(selected, { scale: new THREE.Vector3(1, 1, 1) });
+  }
 });
 on($('btnGround'), 'click', () => {
-  if (!selected) return;
-  selected.updateMatrixWorld(true);
-  const b = new THREE.Box3().setFromObject(selected);
-  if (b.isEmpty()) return;
-  const targetPos = selected.position.clone();
-  targetPos.y -= b.min.y;
-  animateTransform(selected, { pos: targetPos });
+  if (!selection.length) return;
+  // Drop each selected object onto the ground independently
+  const items = selection.slice();
+  items.forEach((obj) => {
+    obj.updateMatrixWorld(true);
+    const b = new THREE.Box3().setFromObject(obj);
+    if (b.isEmpty()) return;
+    const targetPos = obj.position.clone();
+    targetPos.y -= b.min.y;
+    animateTransform(obj, { pos: targetPos });
+  });
 });
 
 function sceneBox() {
@@ -1179,8 +1849,8 @@ function setView(kind) {
   animateCamera(targetPos, t, 400, DEFAULT_FOV);
 }
 function focusSelected() {
-  if (!selected) return setView('persp');
-  const box = new THREE.Box3().setFromObject(selected);
+  if (!selection.length) return setView('persp');
+  const box = selection.length > 1 ? selectionBox() : new THREE.Box3().setFromObject(selected);
   if (box.isEmpty()) return;
   const c = box.getCenter(new THREE.Vector3());
   const r = Math.max(0.3, box.getSize(new THREE.Vector3()).length());
@@ -1539,10 +2209,13 @@ orbit.addEventListener('start', () => { if (!activeTweens.has('camera')) setActi
 /* ------------------------------------------------------------------ */
 /* Screenshot / export                                                 */
 /* ------------------------------------------------------------------ */
-/** Renders exactly the area inside the frame guide at the chosen resolution.
- *  Uses the SAME display mode as the live viewport (Shaded or Canny) so
- *  Screenshot and Transfer to Weavy match what you see. */
-async function captureCanvas() {
+/**
+ * Renders exactly the area inside the frame guide at the chosen resolution.
+ * options.forceShaded — temporarily render shaded (used as OpenCV Canny source).
+ * Default: same display mode as the live viewport.
+ */
+async function captureCanvas(options = {}) {
+  const forceShaded = !!options.forceShaded;
   const vw = viewport.clientWidth || 1, vh = viewport.clientHeight || 1;
   const fr = frameRect(vw, vh);
   const { w, h } = shotPixelSize();
@@ -1550,6 +2223,7 @@ async function captureCanvas() {
   const prevPR = renderer.getPixelRatio();
   const prevSize = renderer.getSize(new THREE.Vector2());
   const prevAspect = camera.aspect;
+  const prevMode = settings.displayMode;
 
   // crop the view to the frame guide (same framing you see on screen)
   camera.aspect = vw / vh;
@@ -1557,16 +2231,17 @@ async function captureCanvas() {
   camera.updateProjectionMatrix();
   renderer.setPixelRatio(1);
   renderer.setSize(w, h, false);
-  // cleanShot hides gizmo/selection; mode (canny/shaded) comes from settings.displayMode
+  if (forceShaded) settings.displayMode = 'shaded';
   renderDisplay(camera, { cleanShot: true });
+  if (forceShaded) settings.displayMode = prevMode;
 
   const out = document.createElement('canvas');
   out.width = w;
   out.height = h;
   const ctx = out.getContext('2d');
   ctx.drawImage(renderer.domElement, 0, 0);
-  // Dimension overlays only in shaded shots (they fight the line-art look)
-  if (settings.dimsInShot && selected && !isCanny()) {
+  // Dimension overlays only on true shaded shots (not canny / not opencv source)
+  if (settings.dimsInShot && selected && !isCanny() && !forceShaded) {
     drawDimensions(ctx, selected, camera, w, h, w / fr.w);
   }
 
@@ -1581,17 +2256,299 @@ async function captureCanvas() {
   return out;
 }
 
-async function capturePngBlob() {
-  const c = await captureCanvas();
+/* ------------------------------------------------------------------ */
+/* Canny freeze — LOCAL OpenCV npm package (no CDN).                   */
+/* Falls back to pure-JS edges if the local WASM fails to init.        */
+/* ------------------------------------------------------------------ */
+
+/** Wait until Emscripten runtime exposes cv.Mat (with hard timeout). */
+function waitForCvRuntime(cv, timeoutMs = 12000) {
+  return new Promise((resolve, reject) => {
+    if (!cv) return reject(new Error('cv missing'));
+    if (typeof cv.Mat === 'function') return resolve(cv);
+    let done = false;
+    const finish = (ok, err) => {
+      if (done) return;
+      done = true;
+      clearTimeout(t);
+      ok ? resolve(cv) : reject(err || new Error('OpenCV init failed'));
+    };
+    const t = setTimeout(() => finish(false, new Error('OpenCV init timeout')), timeoutMs);
+    try {
+      const prev = cv.onRuntimeInitialized;
+      cv.onRuntimeInitialized = () => {
+        try { if (typeof prev === 'function') prev(); } catch {}
+        // small delay: Mat sometimes appears a tick after the callback
+        setTimeout(() => {
+          if (typeof cv.Mat === 'function') finish(true);
+          else finish(false, new Error('OpenCV Mat missing after init'));
+        }, 0);
+      };
+    } catch (e) {
+      finish(false, e);
+    }
+    // Poll too — some builds never fire onRuntimeInitialized if already ready
+    const poll = setInterval(() => {
+      if (typeof cv.Mat === 'function') {
+        clearInterval(poll);
+        finish(true);
+      }
+    }, 50);
+    setTimeout(() => clearInterval(poll), timeoutMs + 50);
+  });
+}
+
+/**
+ * Load OpenCV from the local node_modules bundle (served by Next.js webpack).
+ * No network / CDN. Times out → caller uses pure-JS Canny.
+ */
+function loadOpenCV() {
+  if (typeof window !== 'undefined' && window.cv && typeof window.cv.Mat === 'function') {
+    return Promise.resolve(window.cv);
+  }
+  if (cvReady) return cvReady;
+
+  cvReady = (async () => {
+    // Dynamic import — heavy ~8–10 MB chunk, only when user clicks Canny
+    const mod = await import('@techstark/opencv-js');
+    let cv = mod && (mod.default || mod);
+    // Some builds export a Promise
+    if (cv && typeof cv.then === 'function') cv = await cv;
+    if (!cv) throw new Error('OpenCV module empty');
+    window.cv = cv;
+    await waitForCvRuntime(cv, 12000);
+    return cv;
+  })().catch((e) => {
+    cvReady = null;
+    throw e;
+  });
+
+  return cvReady;
+}
+
+/**
+ * Classic OpenCV Canny → black background + white edges on a canvas.
+ * Tuned for furniture / room stills (thin clean lines).
+ */
+function openCvCannyCanvas(cv, srcCanvas) {
+  const w = srcCanvas.width;
+  const h = srcCanvas.height;
+  const src = cv.imread(srcCanvas);
+  const gray = new cv.Mat();
+  const blur = new cv.Mat();
+  const edges = new cv.Mat();
+  const rgba = new cv.Mat();
+  try {
+    cv.cvtColor(src, gray, cv.COLOR_RGBA2GRAY);
+    cv.GaussianBlur(gray, blur, new cv.Size(3, 3), 0, 0, cv.BORDER_DEFAULT);
+    cv.Canny(blur, edges, 40, 120, 3, false);
+    cv.cvtColor(edges, rgba, cv.COLOR_GRAY2RGBA);
+    const out = document.createElement('canvas');
+    out.width = w;
+    out.height = h;
+    cv.imshow(out, rgba);
+    return out;
+  } finally {
+    src.delete(); gray.delete(); blur.delete(); edges.delete(); rgba.delete();
+  }
+}
+
+/**
+ * Pure-JS Canny-style edges (no WASM). Used when every OpenCV CDN fails.
+ * Grayscale → blur → Sobel magnitude → threshold → white on black.
+ */
+/**
+ * Local pure-JS Canny-style edges (no WASM).
+ * — light blur keeps small furniture detail
+ * — non-max suppression → true thin 1px lines
+ * — double-threshold + hysteresis → precise continuous edges
+ */
+function jsCannyCanvas(srcCanvas) {
+  const w = srcCanvas.width;
+  const h = srcCanvas.height;
+  const sctx = srcCanvas.getContext('2d', { willReadFrequently: true });
+  const src = sctx.getImageData(0, 0, w, h);
+  const n = w * h;
+  const gray = new Float32Array(n);
+  const sm = new Float32Array(n);
+  const mag = new Float32Array(n);
+  const gxA = new Float32Array(n);
+  const gyA = new Float32Array(n);
+  // 0=none, 1=weak, 2=strong (after NMS)
+  const edge = new Uint8Array(n);
+
+  // 1) Luma
+  for (let i = 0, p = 0; i < n; i++, p += 4) {
+    gray[i] = 0.299 * src.data[p] + 0.587 * src.data[p + 1] + 0.114 * src.data[p + 2];
+  }
+
+  // 2) Light Gaussian 3x3 (sigma≈0.8) — less smear than box blur → more detail
+  // kernel: 1 2 1 / 2 4 2 / 1 2 1  (÷16)
+  for (let y = 1; y < h - 1; y++) {
+    for (let x = 1; x < w - 1; x++) {
+      const i = y * w + x;
+      sm[i] = (
+        gray[i - w - 1] + 2 * gray[i - w] + gray[i - w + 1] +
+        2 * gray[i - 1] + 4 * gray[i] + 2 * gray[i + 1] +
+        gray[i + w - 1] + 2 * gray[i + w] + gray[i + w + 1]
+      ) * 0.0625;
+    }
+  }
+  // copy borders
+  for (let x = 0; x < w; x++) { sm[x] = gray[x]; sm[(h - 1) * w + x] = gray[(h - 1) * w + x]; }
+  for (let y = 0; y < h; y++) { sm[y * w] = gray[y * w]; sm[y * w + w - 1] = gray[y * w + w - 1]; }
+
+  // 3) Sobel gradients
+  let maxM = 1e-6;
+  for (let y = 1; y < h - 1; y++) {
+    for (let x = 1; x < w - 1; x++) {
+      const i = y * w + x;
+      const gx =
+        -sm[i - w - 1] + sm[i - w + 1]
+        - 2 * sm[i - 1] + 2 * sm[i + 1]
+        - sm[i + w - 1] + sm[i + w + 1];
+      const gy =
+        -sm[i - w - 1] - 2 * sm[i - w] - sm[i - w + 1]
+        + sm[i + w - 1] + 2 * sm[i + w] + sm[i + w + 1];
+      gxA[i] = gx;
+      gyA[i] = gy;
+      const m = Math.hypot(gx, gy);
+      mag[i] = m;
+      if (m > maxM) maxM = m;
+    }
+  }
+
+  // 4) Non-maximum suppression — keep only the local peak along the gradient → thin lines
+  for (let y = 1; y < h - 1; y++) {
+    for (let x = 1; x < w - 1; x++) {
+      const i = y * w + x;
+      const m = mag[i];
+      if (m < 1e-6) continue;
+      const gx = gxA[i], gy = gyA[i];
+      const ax = Math.abs(gx), ay = Math.abs(gy);
+      // Quantize direction to 0° / 45° / 90° / 135°
+      let m1, m2;
+      if (ax > ay * 2.414) {
+        // ~0° horizontal gradient → compare left/right
+        m1 = mag[i - 1]; m2 = mag[i + 1];
+      } else if (ay > ax * 2.414) {
+        // ~90° vertical gradient → compare up/down
+        m1 = mag[i - w]; m2 = mag[i + w];
+      } else if ((gx > 0 && gy > 0) || (gx < 0 && gy < 0)) {
+        // ~45°
+        m1 = mag[i - w + 1]; m2 = mag[i + w - 1];
+      } else {
+        // ~135°
+        m1 = mag[i - w - 1]; m2 = mag[i + w + 1];
+      }
+      // strict peak (thin); tiny epsilon avoids dropping plateaus entirely
+      if (m >= m1 - 1e-4 && m >= m2 - 1e-4) edge[i] = 1; // candidate
+    }
+  }
+
+  // 5) Double threshold — lower lo pulls more interior detail (panels, pillows, plant)
+  //    hi stays moderate so walls don't explode into noise
+  const hi = maxM * 0.10;
+  const lo = maxM * 0.04;
+  for (let i = 0; i < n; i++) {
+    if (!edge[i]) continue;
+    const m = mag[i];
+    if (m >= hi) edge[i] = 2;      // strong
+    else if (m >= lo) edge[i] = 1; // weak
+    else edge[i] = 0;
+  }
+
+  // 6) Hysteresis — keep weak edges that connect to strong (precise continuous lines)
+  const stack = [];
+  for (let i = 0; i < n; i++) if (edge[i] === 2) stack.push(i);
+  while (stack.length) {
+    const i = stack.pop();
+    const x = i % w, y = (i / w) | 0;
+    for (let dy = -1; dy <= 1; dy++) {
+      for (let dx = -1; dx <= 1; dx++) {
+        if (!dx && !dy) continue;
+        const xx = x + dx, yy = y + dy;
+        if (xx < 1 || yy < 1 || xx >= w - 1 || yy >= h - 1) continue;
+        const j = yy * w + xx;
+        if (edge[j] === 1) {
+          edge[j] = 2;
+          stack.push(j);
+        }
+      }
+    }
+  }
+
+  // 7) Render strong edges only → pure white on black (1px thin)
+  const out = document.createElement('canvas');
+  out.width = w;
+  out.height = h;
+  const octx = out.getContext('2d');
+  const img = octx.createImageData(w, h);
+  const d = img.data;
+  for (let i = 0; i < n; i++) {
+    const v = edge[i] === 2 ? 255 : 0;
+    const p = i * 4;
+    d[p] = d[p + 1] = d[p + 2] = v;
+    d[p + 3] = 255;
+  }
+  octx.putImageData(img, 0, 0);
+  return out;
+}
+
+/** Race a promise against a timeout (rejects on timeout). */
+function withTimeout(promise, ms, label = 'timeout') {
+  return new Promise((resolve, reject) => {
+    const t = setTimeout(() => reject(new Error(label)), ms);
+    promise.then(
+      (v) => { clearTimeout(t); resolve(v); },
+      (e) => { clearTimeout(t); reject(e); }
+    );
+  });
+}
+
+/**
+ * Best available Canny. Prefer LOCAL OpenCV npm package; if it hangs/fails
+ * within ~8s, use pure-JS edges so the UI never freezes on "Loading…".
+ */
+async function makeCannyCanvas(srcCanvas) {
+  try {
+    const cv = await withTimeout(loadOpenCV(), 8000, 'OpenCV load timeout');
+    return openCvCannyCanvas(cv, srcCanvas);
+  } catch (e) {
+    console.warn('OpenCV unavailable — pure-JS Canny fallback', e);
+    toast('Using built-in edge detect (local OpenCV not ready)', 'warn', 3500);
+    return jsCannyCanvas(srcCanvas);
+  }
+}
+
+async function canvasToPngBlob(c) {
   return new Promise((res, rej) => c.toBlob((b) => (b ? res(b) : rej(new Error('PNG encode failed'))), 'image/png'));
+}
+
+/**
+ * Screenshot / Weavy PNG.
+ * Canny mode → shaded capture + OpenCV.js Canny (lazy). Falls back to GPU canny if OpenCV fails.
+ * Shaded mode → plain shaded capture.
+ */
+async function capturePngBlob() {
+  // Frozen Canny → exact same OpenCV image shown in the viewport
+  if (cannyFrozen && cannyFreezeBlob) {
+    return cannyFreezeBlob;
+  }
+  if (isCanny() && cannyFreezeEl && !cannyFreezeEl.hidden && cannyFreezeEl.width > 0) {
+    return canvasToPngBlob(cannyFreezeEl);
+  }
+  // Shaded (or not yet frozen): normal capture
+  return canvasToPngBlob(await captureCanvas());
 }
 
 async function saveScreenshot() {
   try {
+    if (cannyGenerating) { toast('Wait for Canny to finish…', 'warn'); return; }
     const blob = await capturePngBlob();
     const s = sceneById(activeSceneId);
     downloadBlob(blob, s ? `${safeName()}_${cleanFile(s.name) || 'scene'}.png` : `${safeName()}.png`);
-    toast('Screenshot saved as PNG', 'ok');
+    toast(cannyFrozen ? 'Screenshot saved (OpenCV Canny freeze)' : 'Screenshot saved as PNG', 'ok');
   } catch (e) { toast(`Screenshot failed: ${e.message}`, 'error'); }
 }
 
@@ -1788,6 +2745,7 @@ function isValidUrl(s) {
 }
 
 function transferToWeavy() {
+  if (cannyGenerating) { toast('Wait for Canny to finish…', 'warn'); return; }
   const url = (settings.weavyUrl || '').trim();
   if (url && !isValidUrl(url)) {
     toast('The Weavy project link is not a valid URL — fix it in the Export tab', 'error', 6000);
@@ -1823,26 +2781,43 @@ function transferToWeavy() {
 /* ------------------------------------------------------------------ */
 /* Input / UI wiring                                                   */
 /* ------------------------------------------------------------------ */
-root.querySelectorAll('[data-add]').forEach((b) => on(b, 'click', () => addPrimitive(b.dataset.add)));
-on($('btnImport'), 'click', () => $('fileInput').click());
+root.querySelectorAll('[data-add]').forEach((b) => on(b, 'click', () => {
+  if (cannyFrozen || cannyGenerating) return;
+  addPrimitive(b.dataset.add);
+}));
+on($('btnImport'), 'click', () => {
+  if (cannyFrozen || cannyGenerating) return;
+  $('fileInput').click();
+});
 on($('fileInput'), 'change', async (e) => {
+  if (cannyFrozen || cannyGenerating) { e.target.value = ''; return; }
   await importFiles([...e.target.files]);
   e.target.value = '';
 });
 
 function setMode(mode) {
+  if (cannyFrozen || cannyGenerating) return;
   tc.setMode(mode);
   root.querySelectorAll('[data-mode]').forEach((b) => b.classList.toggle('active', b.dataset.mode === mode));
 }
 root.querySelectorAll('[data-mode]').forEach((b) => on(b, 'click', () => setMode(b.dataset.mode)));
 on($('btnSpace'), 'click', () => {
+  if (cannyFrozen || cannyGenerating) return;
   tc.setSpace(tc.space === 'world' ? 'local' : 'world');
   $('btnSpace').textContent = tc.space === 'world' ? 'World' : 'Local';
 });
-root.querySelectorAll('[data-view]').forEach((b) => on(b, 'click', () => { stopPlaying(); setView(b.dataset.view); }));
-on($('btnFocus'), 'click', () => { stopPlaying(); focusSelected(); });
-on($('btnDup'), 'click', duplicateSelected);
-on($('btnDel'), 'click', deleteSelected);
+root.querySelectorAll('[data-view]').forEach((b) => on(b, 'click', () => {
+  if (cannyFrozen || cannyGenerating) return;
+  stopPlaying();
+  setView(b.dataset.view);
+}));
+on($('btnFocus'), 'click', () => {
+  if (cannyFrozen || cannyGenerating) return;
+  stopPlaying();
+  focusSelected();
+});
+on($('btnDup'), 'click', () => { if (!cannyFrozen && !cannyGenerating) duplicateSelected(); });
+on($('btnDel'), 'click', () => { if (!cannyFrozen && !cannyGenerating) deleteSelected(); });
 on($('btnUndo'), 'click', undo);
 on($('btnRedo'), 'click', redo);
 on($('btnShot'), 'click', saveScreenshot);
@@ -1867,10 +2842,15 @@ root.querySelectorAll('.tabs [data-tab]').forEach((b) =>
 const raycaster = new THREE.Raycaster();
 const ndc = new THREE.Vector2();
 let downAt = null;
-on(renderer.domElement, 'pointerdown', (e) => { downAt = { x: e.clientX, y: e.clientY }; });
+// Capture click start + Ctrl/Cmd so multi-select works even if the key is released mid-click
+on(renderer.domElement, 'pointerdown', (e) => {
+  downAt = { x: e.clientX, y: e.clientY, ctrl: e.ctrlKey, meta: e.metaKey };
+});
 on(renderer.domElement, 'pointerup', (e) => {
   if (!downAt || e.button !== 0) return;
+  if (cannyFrozen || cannyGenerating) { downAt = null; return; }
   const moved = Math.hypot(e.clientX - downAt.x, e.clientY - downAt.y);
+  const additive = !!(downAt.ctrl || downAt.meta || e.ctrlKey || e.metaKey);
   downAt = null;
   if (moved > 4 || tc.dragging || (tcHelper.visible && tc.axis)) return;
   const r = renderer.domElement.getBoundingClientRect();
@@ -1881,10 +2861,14 @@ on(renderer.domElement, 'pointerup', (e) => {
     for (let o = h.object; o; o = o.parent) if (!o.visible) return false;
     return true;
   });
-  if (!hit) return select(null);
+  if (!hit) {
+    if (!additive) select(null);
+    return;
+  }
   let o = hit.object;
   while (o.parent && o.parent !== objectsRoot) o = o.parent;
-  select(o);
+  if (additive) toggleSelect(o);
+  else select(o);
 });
 
 // Drag & drop import
@@ -1896,11 +2880,27 @@ on(viewport, 'drop', (e) => {
   if (e.dataTransfer?.files?.length) importFiles([...e.dataTransfer.files]);
 });
 
+// Shift held → 5° rotation snap while using the rotate gizmo
+on(window, 'keydown', (e) => {
+  if (e.key === 'Shift' && !e.repeat) applyShiftRotSnap(true);
+});
+on(window, 'keyup', (e) => {
+  if (e.key === 'Shift') applyShiftRotSnap(false);
+});
+// If window blurs mid-drag, clear Shift snap
+on(window, 'blur', () => applyShiftRotSnap(false));
+
 on(window, 'keydown', (e) => {
   const tag = e.target?.tagName;
   if (tag === 'INPUT' || tag === 'SELECT' || tag === 'TEXTAREA') return;
   const k = e.key.toLowerCase();
   const mod = e.ctrlKey || e.metaKey;
+  // While Canny is frozen: only allow leaving freeze, screenshot/save
+  if (cannyFrozen || cannyGenerating) {
+    if (k === 'escape') { e.preventDefault(); setDisplayMode('shaded'); return; }
+    if (mod && k === 's') { e.preventDefault(); saveProject(); return; }
+    return;
+  }
   if (mod && k === 'd') { e.preventDefault(); duplicateSelected(); return; }
   if (mod && k === 's') { e.preventDefault(); saveProject(); return; }
   if (mod && !e.shiftKey && k === 'z') { e.preventDefault(); undo(); return; }
@@ -1919,7 +2919,7 @@ on(window, 'keydown', (e) => {
   else if (k === 'r') setMode('scale');
   else if (k === 'q') $('btnSpace').click();
   else if (k === 'f') focusSelected();
-  else if (k === 'h' && selected) toggleVisible(selected);
+  else if (k === 'h' && selection.length) toggleVisibleSelection();
   else if (k === 'delete' || k === 'backspace' || k === 'x') deleteSelected();
 });
 
@@ -1944,6 +2944,8 @@ cleanups.push(() => ro.disconnect());
 
 function loop() {
   rafId = requestAnimationFrame(loop);
+  // While Canny freeze is up the 3D view is covered — skip GL work to save GPU
+  if (cannyFrozen) return;
   orbit.update();
   renderDisplay(camera);
 
@@ -1952,8 +2954,7 @@ function loop() {
   octx.setTransform(1, 0, 0, 1, 0, 0);
   octx.clearRect(0, 0, overlay.width, overlay.height);
   octx.setTransform(dpr, 0, 0, dpr, 0, 0);
-  // Dim lines stay out of Canny so the shot stays pure black/white edges
-  if (settings.showDims && selected && selected.visible && !isCanny()) {
+  if (settings.showDims && selected && selected.visible) {
     drawDimensions(octx, selected, camera, vw, vh, 1);
   }
   drawFrameGuide(octx, vw, vh);
@@ -1989,12 +2990,19 @@ return function dispose() {
   tc.detach();
   tc.dispose?.();
   orbit.dispose();
+  for (const obj of [...selectionHelpers.keys()]) disposeHelper(obj);
   scene.traverse((o) => {
     o.geometry?.dispose?.();
     (Array.isArray(o.material) ? o.material : [o.material]).forEach((m) => m?.dispose?.());
   });
-  cannyMatSolid.dispose();
-  cannyMatEdge.dispose();
+  cannyNormalMat.dispose();
+  cannyEdgeMat.dispose();
+  cannyQuad.geometry.dispose();
+  if (cannyRT) {
+    cannyRT.depthTexture?.dispose?.();
+    cannyRT.dispose();
+    cannyRT = null;
+  }
   renderer.dispose();
   renderer.domElement.remove();
 };

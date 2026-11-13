@@ -55,7 +55,7 @@ export default function SceneComposer() {
 
         <div className="group" aria-label="Display mode">
           <button type="button" data-display="shaded" className="active" title="Normal shaded materials">Shaded</button>
-          <button type="button" data-display="canny" title="Canny / line art: black background, white outer edges (also used for Screenshot and Transfer to Weavy)">Canny</button>
+          <button type="button" data-display="canny" title="Freeze current view as OpenCV Canny line art (static). Orbit/edit locked until you switch back to Shaded.">Canny</button>
         </div>
 
         <div className="group" aria-label="View">
@@ -89,6 +89,9 @@ export default function SceneComposer() {
 
         <section id="viewport">
           <canvas id="overlay"></canvas>
+          {/* Static OpenCV Canny freeze — shown only while Canny mode is active */}
+          <canvas id="cannyFreeze" hidden aria-hidden="true"></canvas>
+          <div id="cannyBusy" hidden aria-live="polite">Generating Canny…</div>
           <div id="dropHint">Drop .glb / .gltf to import</div>
 
           {/* SKETCHUP-STYLE SCENES BAR */}
@@ -132,7 +135,7 @@ export default function SceneComposer() {
 
           {/* DIMENSIONS (mm) */}
           <div className="tabpanel" id="tab-dims">
-            <p className="empty" id="dimsEmpty">Select an object to edit its size in mm.</p>
+            <p className="empty" id="dimsEmpty">Select an object (Ctrl+click multi). Pos/Rot apply to all selected.</p>
             <h4>Size <small>(mm)</small>
               <label className="inline"><input id="lockRatio" type="checkbox" /> 🔒 Lock ratio</label></h4>
             <div className="xyz">
@@ -277,7 +280,7 @@ export default function SceneComposer() {
             <label>Weavy project link
               <input id="weavyUrl" type="url" placeholder="https://app.weavy.ai/flow/…" spellCheck={false} /></label>
             <label className="inline"><input id="openWeavy" type="checkbox" /> Open this link after copying</label>
-            <p className="note">Transfer copies a PNG of the <b>current display mode</b> (Shaded or Canny) to your clipboard and opens your project link (same tab each time). In Weavy, click the canvas and press <b>Ctrl+V</b>. If the clipboard is blocked, the PNG downloads instead.</p>
+            <p className="note">Transfer copies a PNG of the <b>current display mode</b>. In <b>Canny</b> it sends the frozen OpenCV line-art. Click the canvas in Weavy and press <b>Ctrl+V</b>. If the clipboard is blocked, the PNG downloads instead.</p>
 
             <h4>Project file</h4>
             <p className="note"><b>Save Project</b> downloads ONE <b>.zip</b> containing <b>project.json</b> (scenes, settings, imported GLBs) and <b>scene.glb</b>. Open Project accepts the .zip directly (or an older .json).</p>
@@ -285,7 +288,7 @@ export default function SceneComposer() {
         </aside>
       </main>
 
-      <footer id="status">W/E/R move·rotate·scale · F focus · H hide · Ctrl+Z undo · Ctrl+Y redo · Ctrl+S save project · Ctrl+D duplicate · Del delete · PgUp/PgDn scenes · Esc deselect</footer>
+      <footer id="status">Click select · Ctrl+click multi · W/E/R move·rotate·scale · Shift+rotate = 5° snap · F focus · H hide · Ctrl+Z/Y undo/redo · Ctrl+S save · Del delete · Esc deselect</footer>
       <div id="toast" role="status" aria-live="polite"></div>
       <input id="fileInput" type="file" accept=".glb,.gltf" multiple hidden />
       <input id="projectFileInput" type="file" accept=".zip,.json,application/zip,application/json" hidden />

@@ -10,14 +10,20 @@
 }
 .sc-root, .sc-root * { box-sizing: border-box; }
 .sc-root {
-  height: 100dvh;
-  min-height: 480px;
+  width: 100%;
+  height: 100%;
+  min-height: 100%;
+  max-height: 100%;
   display: grid;
-  grid-template-rows: auto 1fr auto;
+  grid-template-rows: auto minmax(0, 1fr) auto;
   background: var(--bg);
   color: var(--text);
   font: 12px/1.4 system-ui, -apple-system, "Segoe UI", sans-serif;
   overflow: hidden;
+  /* Lock to the visible viewport even if a parent isn’t full height */
+  position: fixed;
+  inset: 0;
+  z-index: 1;
 }
 .sc-root button, .sc-root input, .sc-root select { font: inherit; color: inherit; }
 .sc-root button {
@@ -73,6 +79,7 @@
 }
 .sc-root #outliner li:hover { background: var(--panel-2); }
 .sc-root #outliner li.selected { background: color-mix(in srgb, var(--accent) 22%, transparent); }
+.sc-root #outliner li.selected.primary { box-shadow: inset 3px 0 0 var(--accent); }
 .sc-root #outliner li.hidden-obj .nm { opacity: .45; }
 .sc-root #outliner .eye { border: 0; background: none; padding: 0 2px; color: var(--muted); }
 .sc-root #outliner .nm { flex: 1; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
@@ -82,6 +89,24 @@
 .sc-root #viewport { position: relative; overflow: hidden; min-height: 0; background: #1d1f24; }
 .sc-root #viewport > canvas { display: block; position: absolute; inset: 0; width: 100%; height: 100%; }
 .sc-root #overlay { pointer-events: none; z-index: 2; }
+/* Static OpenCV Canny freeze: covers the 3D canvas, blocks orbit/gizmo */
+.sc-root #cannyFreeze {
+  z-index: 4;
+  background: #000;
+  object-fit: contain;
+  pointer-events: auto; /* block orbit / pick under the freeze */
+  cursor: default;
+}
+.sc-root #cannyFreeze[hidden] { display: none !important; }
+.sc-root #cannyBusy {
+  position: absolute; inset: 0; z-index: 5;
+  display: grid; place-items: center;
+  background: rgba(0,0,0,.72); color: #fff;
+  font-size: 14px; font-weight: 600; letter-spacing: .02em;
+  pointer-events: all;
+}
+.sc-root #cannyBusy[hidden] { display: none !important; }
+.sc-root #viewport.canny-frozen #overlay { visibility: hidden; }
 .sc-root #dropHint {
   position: absolute; inset: 12px; display: none; place-items: center; z-index: 3;
   border: 2px dashed var(--accent); border-radius: 12px; background: rgba(0,0,0,.35);
@@ -137,7 +162,26 @@
 
 /* Side panel / narrow screens: stack viewport, properties, outliner */
 @media (max-width: 760px) {
-  .sc-root { overflow: auto; grid-template-rows: auto auto auto; }
+  html, body {
+    overflow: auto;
+    height: auto;
+    max-height: none;
+    position: static;
+  }
+  body > * {
+    height: auto;
+    max-height: none;
+    overflow: visible;
+  }
+  .sc-root {
+    position: relative;
+    inset: auto;
+    overflow: auto;
+    max-height: none;
+    min-height: 100dvh;
+    height: auto;
+    grid-template-rows: auto auto auto;
+  }
   .sc-root main {
     grid-template-columns: minmax(0, 1fr);
     grid-template-areas: "view" "right" "left";
