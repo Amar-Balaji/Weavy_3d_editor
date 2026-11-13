@@ -245,6 +245,7 @@ const DEFAULTS = {
   weavyUrl: '', openWeavy: true, fileName: 'scene',
   bg: '#1d1f24', ambient: 0.6, sun: 2.2, sunAz: 35, shadows: true, grid: true,
   sceneSaveVis: true, sceneSaveEnv: false, sceneTransition: 1.2, scenePause: 1.5,
+  displayMode: 'shaded', // 'shaded' | 'canny' — same mode is used for viewport + Screenshot + Transfer to Weavy
 };
 const settings = { ...DEFAULTS };
 const BINDINGS = {
@@ -260,6 +261,7 @@ const NUMERIC_KEYS = new Set(['ambient', 'sun', 'sunAz', 'sceneTransition', 'sce
 
 async function loadSettings() {
   try { Object.assign(settings, JSON.parse(localStorage.getItem('sc-settings') || '{}')); } catch (e) { console.warn(e); }
+  if (settings.displayMode !== 'canny' && settings.displayMode !== 'shaded') settings.displayMode = 'shaded';
 }
 function saveSettings() {
   try { localStorage.setItem('sc-settings', JSON.stringify(settings)); } catch (e) { console.warn(e); }
@@ -409,12 +411,143 @@ function applySettings() {
   sun.intensity = +settings.sun;
   setSunAzimuth(+settings.sunAz);
   sun.castShadow = !!settings.shadows;
-  ground.visible = !!settings.shadows;
+  ground.visible = !!settings.shadows && settings.displayMode !== 'canny';
   buildGrid(+settings.gridMm);
-  grid.visible = !!settings.grid;
+  grid.visible = !!settings.grid && settings.displayMode !== 'canny';
   tc.setTranslationSnap(+settings.snapMm > 0 ? +settings.snapMm / 1000 : null);
   tc.setRotationSnap(+settings.rotSnap > 0 ? THREE.MathUtils.degToRad(+settings.rotSnap) : null);
+  syncDisplayModeUI();
 }
+
+/* ------------------------------------------------------------------ */
+/* Display modes (Shaded / Canny) — shared by viewport + PNG + Weavy  */
+/* ------------------------------------------------------------------ */
+const cannyMatSolid = new THREE.MeshBasicMaterial({ color: 0x000000, side: THREE.DoubleSide });
+// Outer contour via back-face expand along normals (classic inverted-hull outline)
+const cannyMatEdge = new THREE.MeshBasicMaterial({
+  color: 0xffffff,
+  side: THREE.BackSide,
+  depthWrite: false,
+  depthTest: true,
+});
+cannyMatEdge.onBeforeCompile = (shader) => {
+  shader.uniforms.uOutline = { value: 0.014 }; // ~14 mm world expand
+  shader.vertexShader = `uniform float uOutline;\n${shader.vertexShader}`.replace(
+    '#include <begin_vertex>',
+    `#include <begin_vertex>
+     transformed += normalize( objectNormal ) * uOutline;`
+  );
+};
+cannyMatEdge.customProgramCacheKey = () => 'canny-outline-v1';
+
+function isCanny() {
+  return settings.displayMode === 'canny';
+}
+
+function syncDisplayModeUI() {
+  root.querySelectorAll('[data-display]').forEach((b) => {
+    b.classList.toggle('active', b.dataset.display === settings.displayMode);
+  });
+}
+
+function setDisplayMode(mode) {
+  if (mode !== 'shaded' && mode !== 'canny') return;
+  if (settings.displayMode === mode) return;
+  settings.displayMode = mode;
+  saveSettings();
+  applySettings();
+  toast(mode === 'canny'
+    ? 'Canny mode — black + white outer edges (Screenshot & Weavy use this too)'
+    : 'Shaded mode', 'info', 2500);
+}
+
+/**
+ * Renders the current display mode into the WebGL renderer.
+ * options.cleanShot: hide selection gizmo/box (screenshots / Weavy).
+ * Both the live viewport and capturePngBlob go through this so modes stay in sync.
+ */
+function renderDisplay(cam, options = {}) {
+  const cleanShot = !!options.cleanShot;
+  const prev = {
+    bg: scene.background,
+    grid: grid ? grid.visible : false,
+    ground: ground.visible,
+    box: boxHelper.visible,
+    tc: tcHelper.visible,
+    ambient: ambient.intensity,
+    sun: sun.intensity,
+    tone: renderer.toneMapping,
+    clearColor: new THREE.Color(),
+    clearAlpha: renderer.getClearAlpha(),
+  };
+  renderer.getClearColor(prev.clearColor);
+
+  if (cleanShot) {
+    tcHelper.visible = false;
+    boxHelper.visible = false;
+  }
+
+  if (isCanny()) {
+    // Canny / line-art: black field + white outer silhouette only
+    scene.background = null;
+    renderer.setClearColor(0x000000, 1);
+    renderer.toneMapping = THREE.NoToneMapping; // keep pure #fff edges
+    if (grid) grid.visible = false;
+    ground.visible = false;
+    ambient.intensity = 0;
+    sun.intensity = 0;
+    // Hide selection box in live Canny (gizmo still usable for positioning)
+    if (!cleanShot) boxHelper.visible = false;
+
+    const overrides = []; // [mesh, originalMaterial]
+    objectsRoot.traverse((o) => {
+      if (!o.isMesh || !o.visible) return;
+      overrides.push([o, o.material]);
+      o.material = cannyMatSolid;
+    });
+
+    // Pass 1 — black solid fill (writes depth)
+    renderer.autoClear = true;
+    renderer.render(scene, cam);
+
+    // Pass 2 — white inverted hull (back faces expanded along normals).
+    // Do NOT clear depth: only the rim past the silhouette stays visible.
+    overrides.forEach(([o]) => { o.material = cannyMatEdge; });
+    renderer.autoClear = false;
+    renderer.render(scene, cam);
+
+    overrides.forEach(([o, m]) => { o.material = m; });
+    renderer.autoClear = true;
+  } else {
+    // Shaded
+    renderer.toneMapping = THREE.ACESFilmicToneMapping;
+    if (settings.transparent && cleanShot) {
+      scene.background = null;
+      renderer.setClearColor(0x000000, 0);
+    } else {
+      scene.background = bgColor;
+      renderer.setClearColor(bgColor, 1);
+    }
+    if (grid) grid.visible = cleanShot ? (!!settings.grid && !!settings.gridInShot) : (!!settings.grid);
+    ground.visible = !!settings.shadows;
+    renderer.render(scene, cam);
+  }
+
+  // restore non-material scene state (materials already restored above)
+  scene.background = prev.bg;
+  if (grid) grid.visible = prev.grid;
+  ground.visible = prev.ground;
+  boxHelper.visible = prev.box;
+  tcHelper.visible = prev.tc;
+  ambient.intensity = prev.ambient;
+  sun.intensity = prev.sun;
+  renderer.toneMapping = prev.tone;
+  renderer.setClearColor(prev.clearColor, prev.clearAlpha);
+}
+
+root.querySelectorAll('[data-display]').forEach((b) => {
+  on(b, 'click', () => setDisplayMode(b.dataset.display));
+});
 
 /* ------------------------------------------------------------------ */
 /* Aspect ratio / screenshot frame                                     */
@@ -1406,26 +1539,17 @@ orbit.addEventListener('start', () => { if (!activeTweens.has('camera')) setActi
 /* ------------------------------------------------------------------ */
 /* Screenshot / export                                                 */
 /* ------------------------------------------------------------------ */
-/** Renders exactly the area inside the frame guide at the chosen resolution. */
+/** Renders exactly the area inside the frame guide at the chosen resolution.
+ *  Uses the SAME display mode as the live viewport (Shaded or Canny) so
+ *  Screenshot and Transfer to Weavy match what you see. */
 async function captureCanvas() {
   const vw = viewport.clientWidth || 1, vh = viewport.clientHeight || 1;
   const fr = frameRect(vw, vh);
   const { w, h } = shotPixelSize();
 
-  // save state
   const prevPR = renderer.getPixelRatio();
   const prevSize = renderer.getSize(new THREE.Vector2());
-  const prevBg = scene.background;
-  const prevGrid = grid.visible;
-  const prevBox = boxHelper.visible;
-  const prevTc = tcHelper.visible;
   const prevAspect = camera.aspect;
-
-  // clean frame: no gizmo / selection box, optional grid & transparency
-  tcHelper.visible = false;
-  boxHelper.visible = false;
-  grid.visible = settings.grid && settings.gridInShot;
-  if (settings.transparent) { scene.background = null; renderer.setClearColor(0x000000, 0); }
 
   // crop the view to the frame guide (same framing you see on screen)
   camera.aspect = vw / vh;
@@ -1433,26 +1557,26 @@ async function captureCanvas() {
   camera.updateProjectionMatrix();
   renderer.setPixelRatio(1);
   renderer.setSize(w, h, false);
-  renderer.render(scene, camera);
+  // cleanShot hides gizmo/selection; mode (canny/shaded) comes from settings.displayMode
+  renderDisplay(camera, { cleanShot: true });
 
   const out = document.createElement('canvas');
   out.width = w;
   out.height = h;
   const ctx = out.getContext('2d');
   ctx.drawImage(renderer.domElement, 0, 0);
-  if (settings.dimsInShot && selected) drawDimensions(ctx, selected, camera, w, h, w / fr.w);
+  // Dimension overlays only in shaded shots (they fight the line-art look)
+  if (settings.dimsInShot && selected && !isCanny()) {
+    drawDimensions(ctx, selected, camera, w, h, w / fr.w);
+  }
 
-  // restore
+  // restore viewport size / camera and redraw live view
   camera.clearViewOffset();
   camera.aspect = prevAspect;
   camera.updateProjectionMatrix();
-  scene.background = prevBg;
-  grid.visible = prevGrid;
-  boxHelper.visible = prevBox;
-  tcHelper.visible = prevTc;
   renderer.setPixelRatio(prevPR);
   renderer.setSize(prevSize.x, prevSize.y, false);
-  renderer.render(scene, camera);
+  renderDisplay(camera);
 
   return out;
 }
@@ -1821,14 +1945,17 @@ cleanups.push(() => ro.disconnect());
 function loop() {
   rafId = requestAnimationFrame(loop);
   orbit.update();
-  renderer.render(scene, camera);
+  renderDisplay(camera);
 
   const vw = viewport.clientWidth, vh = viewport.clientHeight;
   const dpr = window.devicePixelRatio || 1;
   octx.setTransform(1, 0, 0, 1, 0, 0);
   octx.clearRect(0, 0, overlay.width, overlay.height);
   octx.setTransform(dpr, 0, 0, dpr, 0, 0);
-  if (settings.showDims && selected && selected.visible) drawDimensions(octx, selected, camera, vw, vh, 1);
+  // Dim lines stay out of Canny so the shot stays pure black/white edges
+  if (settings.showDims && selected && selected.visible && !isCanny()) {
+    drawDimensions(octx, selected, camera, vw, vh, 1);
+  }
   drawFrameGuide(octx, vw, vh);
 }
 
@@ -1866,6 +1993,8 @@ return function dispose() {
     o.geometry?.dispose?.();
     (Array.isArray(o.material) ? o.material : [o.material]).forEach((m) => m?.dispose?.());
   });
+  cannyMatSolid.dispose();
+  cannyMatEdge.dispose();
   renderer.dispose();
   renderer.domElement.remove();
 };

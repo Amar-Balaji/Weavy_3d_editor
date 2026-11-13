@@ -53,6 +53,11 @@ export default function SceneComposer() {
           <button type="button" id="btnLoadProject" title="Open a saved project (.zip or .json)">📂 Open Project</button>
         </div>
 
+        <div className="group" aria-label="Display mode">
+          <button type="button" data-display="shaded" className="active" title="Normal shaded materials">Shaded</button>
+          <button type="button" data-display="canny" title="Canny / line art: black background, white outer edges (also used for Screenshot and Transfer to Weavy)">Canny</button>
+        </div>
+
         <div className="group" aria-label="View">
           <button type="button" data-view="persp" title="Perspective">Persp</button>
           <button type="button" data-view="front" title="Front">Front</button>
@@ -272,7 +277,7 @@ export default function SceneComposer() {
             <label>Weavy project link
               <input id="weavyUrl" type="url" placeholder="https://app.weavy.ai/flow/…" spellCheck={false} /></label>
             <label className="inline"><input id="openWeavy" type="checkbox" /> Open this link after copying</label>
-            <p className="note">Transfer copies the screenshot to your clipboard and opens your project link (re-using the same tab each time). In Weavy, click the canvas and press <b>Ctrl+V</b>. If the clipboard is blocked, the PNG downloads instead.</p>
+            <p className="note">Transfer copies a PNG of the <b>current display mode</b> (Shaded or Canny) to your clipboard and opens your project link (same tab each time). In Weavy, click the canvas and press <b>Ctrl+V</b>. If the clipboard is blocked, the PNG downloads instead.</p>
 
             <h4>Project file</h4>
             <p className="note"><b>Save Project</b> downloads ONE <b>.zip</b> containing <b>project.json</b> (scenes, settings, imported GLBs) and <b>scene.glb</b>. Open Project accepts the .zip directly (or an older .json).</p>
