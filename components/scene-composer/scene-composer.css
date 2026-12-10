@@ -107,6 +107,23 @@
 }
 .sc-root #cannyBusy[hidden] { display: none !important; }
 .sc-root #viewport.canny-frozen #overlay { visibility: hidden; }
+.sc-root .depth-slider-group {
+  align-items: center;
+  gap: 8px;
+  padding-right: 8px;
+  border-right: 1px solid var(--line);
+}
+.sc-root .depth-slider-group[hidden] { display: none !important; }
+.sc-root .depth-slider-label {
+  display: flex; align-items: center; gap: 8px;
+  color: var(--muted); white-space: nowrap;
+}
+.sc-root .depth-slider-label input[type=range] {
+  width: 120px; accent-color: var(--accent); cursor: pointer;
+}
+.sc-root #depthDistanceVal {
+  min-width: 2ch; color: var(--text); font-variant-numeric: tabular-nums;
+}
 .sc-root #dropHint {
   position: absolute; inset: 12px; display: none; place-items: center; z-index: 3;
   border: 2px dashed var(--accent); border-radius: 12px; background: rgba(0,0,0,.35);
@@ -191,3 +208,6 @@
   .sc-root .group { border-right: 0; padding-right: 0; }
   .sc-root .spacer { display: none; }
 }
+
+/* Hidden blocks inside panels (labels are display:block above, so force hide) */
+.sc-root .tabpanel [hidden] { display: none !important; }

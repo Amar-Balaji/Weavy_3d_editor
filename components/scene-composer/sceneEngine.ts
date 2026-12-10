@@ -238,7 +238,7 @@ function redo() {
 /* Settings (persisted in localStorage)                                */
 /* ------------------------------------------------------------------ */
 const DEFAULTS = {
-  importUnits: 'm', gridMm: '100', snapMm: '0', rotSnap: '0',
+  importUnits: 'm', splatUp: 'ydown', gridMm: '100', snapMm: '0', rotSnap: '0',
   showDims: true, dimsInShot: false,
   shotAspect: 'viewport', customW: 4, customH: 3, showFrame: true,
   shotRes: '2048', transparent: false, gridInShot: false,
@@ -249,7 +249,7 @@ const DEFAULTS = {
 };
 const settings = { ...DEFAULTS };
 const BINDINGS = {
-  importUnits: 'importUnits', gridMm: 'gridSpacing', snapMm: 'moveSnap', rotSnap: 'rotSnap',
+  importUnits: 'importUnits', splatUp: 'splatUp', gridMm: 'gridSpacing', snapMm: 'moveSnap', rotSnap: 'rotSnap',
   showDims: 'showDims', dimsInShot: 'dimsInShot',
   shotAspect: 'shotAspect', customW: 'customW', customH: 'customH', showFrame: 'showFrame',
   shotRes: 'shotRes', transparent: 'shotTransparent', gridInShot: 'shotGrid',
@@ -524,6 +524,521 @@ tc.addEventListener('objectChange', () => {
 const loader = new GLTFLoader();
 loader.setMeshoptDecoder(MeshoptDecoder);
 
+/* ------------------------------------------------------------------ */
+/* GAUSSIAN SPLATS  (.ply 3DGS / compressed .ply / .splat)             */
+/* Self-contained renderer: no extra npm packages, works with r167.    */
+/* ------------------------------------------------------------------ */
+const SPLAT_TEX_W = 2048;
+const SH_C0 = 0.28209479177387814;
+/** obj (wrapper group) -> { data } ; kept out of userData so clone()/JSON never copy big arrays */
+const splatStore = new WeakMap();
+const splatMeshes = new Set(); // live splat meshes (sorted every frame they are visible)
+const splatTextures = new Set();
+const SPLAT_UP_ROT = { ydown: [Math.PI, 0, 0], yup: [0, 0, 0], zup: [-Math.PI / 2, 0, 0] };
+
+const sigmoid = (x) => 1 / (1 + Math.exp(-x));
+const clamp01 = (v) => (v < 0 ? 0 : v > 1 ? 1 : v);
+
+/** Parses the PLY header -> { format, headerLen, elements:[{name,count,props:[{name,type}]}] } */
+function parsePlyHeader(u8) {
+  const maxScan = Math.min(u8.length, 1 << 20);
+  const dec = new TextDecoder();
+  const head = dec.decode(u8.subarray(0, maxScan));
+  const endIdx = head.indexOf('end_header');
+  if (!head.startsWith('ply') || endIdx < 0) throw new Error('Not a PLY file');
+  let headerLen = endIdx + 'end_header'.length;
+  // header ends after the newline that follows end_header
+  while (headerLen < u8.length && u8[headerLen] !== 10) headerLen++;
+  headerLen++;
+  const lines = head.slice(0, endIdx).split(/\r?\n/);
+  let format = '';
+  const elements = [];
+  for (const raw of lines) {
+    const p = raw.trim().split(/\s+/);
+    if (p[0] === 'format') format = p[1];
+    else if (p[0] === 'element') elements.push({ name: p[1], count: parseInt(p[2], 10), props: [] });
+    else if (p[0] === 'property' && elements.length) {
+      if (p[1] === 'list') elements[elements.length - 1].props.push({ name: p[4], type: 'list', countType: p[2], itemType: p[3] });
+      else elements[elements.length - 1].props.push({ name: p[2], type: p[1] });
+    }
+  }
+  return { format, headerLen, elements };
+}
+const PLY_TYPES = {
+  char: [1, 'getInt8'], int8: [1, 'getInt8'], uchar: [1, 'getUint8'], uint8: [1, 'getUint8'],
+  short: [2, 'getInt16'], int16: [2, 'getInt16'], ushort: [2, 'getUint16'], uint16: [2, 'getUint16'],
+  int: [4, 'getInt32'], int32: [4, 'getInt32'], uint: [4, 'getUint32'], uint32: [4, 'getUint32'],
+  float: [4, 'getFloat32'], float32: [4, 'getFloat32'], double: [8, 'getFloat64'], float64: [8, 'getFloat64'],
+};
+function elementLayout(el) {
+  let stride = 0;
+  const offs = {};
+  for (const p of el.props) {
+    if (p.type === 'list') throw new Error(`PLY list property "${p.name}" in ${el.name} is not supported for splats`);
+    const t = PLY_TYPES[p.type];
+    if (!t) throw new Error(`Unsupported PLY type ${p.type}`);
+    offs[p.name] = { off: stride, fn: t[1], size: t[0] };
+    stride += t[0];
+  }
+  return { stride, offs };
+}
+
+/** Allocates the common splat arrays. rot = quaternion (x,y,z,w). */
+function allocSplats(n) {
+  return {
+    n,
+    pos: new Float32Array(n * 3),
+    scale: new Float32Array(n * 3), // linear (not log)
+    rot: new Float32Array(n * 4),
+    rgba: new Uint8Array(n * 4),
+  };
+}
+
+function parseStandardPly(u8, hdr) {
+  const vtx = hdr.elements.find((e) => e.name === 'vertex');
+  if (!vtx) throw new Error('PLY has no vertex element');
+  let start = hdr.headerLen;
+  for (const e of hdr.elements) {
+    if (e === vtx) break;
+    start += elementLayout(e).stride * e.count; // skip earlier elements (rare)
+  }
+  const { stride, offs } = elementLayout(vtx);
+  if (!offs.x || !offs.y || !offs.z) throw new Error('PLY vertices have no x / y / z');
+  const n = vtx.count;
+  const dv = new DataView(u8.buffer, u8.byteOffset + start, Math.min(stride * n, u8.byteLength - start));
+  if (dv.byteLength < stride * n) throw new Error('PLY file is truncated');
+  const S = allocSplats(n);
+  const rd = (o, base) => dv[o.fn](base + o.off, true);
+  const hasDC = offs.f_dc_0 && offs.f_dc_1 && offs.f_dc_2;
+  const rgbKeys = ['red', 'green', 'blue'].map((k) => offs[k] || offs['diffuse_' + k]);
+  const hasRGB = rgbKeys.every(Boolean);
+  const hasScale = offs.scale_0 && offs.scale_1 && offs.scale_2;
+  const hasRot = offs.rot_0 && offs.rot_1 && offs.rot_2 && offs.rot_3;
+  const hasOpacity = !!offs.opacity;
+  for (let i = 0; i < n; i++) {
+    const b = i * stride;
+    S.pos[i * 3] = rd(offs.x, b);
+    S.pos[i * 3 + 1] = rd(offs.y, b);
+    S.pos[i * 3 + 2] = rd(offs.z, b);
+    let r = 0.8, g = 0.8, bl = 0.8;
+    if (hasDC) {
+      r = 0.5 + SH_C0 * rd(offs.f_dc_0, b);
+      g = 0.5 + SH_C0 * rd(offs.f_dc_1, b);
+      bl = 0.5 + SH_C0 * rd(offs.f_dc_2, b);
+    } else if (hasRGB) {
+      const k = rgbKeys[0].size === 1 ? 1 / 255 : 1;
+      r = rd(rgbKeys[0], b) * k; g = rd(rgbKeys[1], b) * k; bl = rd(rgbKeys[2], b) * k;
+    }
+    S.rgba[i * 4] = clamp01(r) * 255;
+    S.rgba[i * 4 + 1] = clamp01(g) * 255;
+    S.rgba[i * 4 + 2] = clamp01(bl) * 255;
+    S.rgba[i * 4 + 3] = (hasOpacity ? sigmoid(rd(offs.opacity, b)) : 1) * 255;
+    if (hasScale) {
+      S.scale[i * 3] = Math.exp(rd(offs.scale_0, b));
+      S.scale[i * 3 + 1] = Math.exp(rd(offs.scale_1, b));
+      S.scale[i * 3 + 2] = Math.exp(rd(offs.scale_2, b));
+    }
+    if (hasRot) {
+      // 3DGS PLY stores rot_0 = w, rot_1..3 = x,y,z
+      S.rot[i * 4 + 3] = rd(offs.rot_0, b);
+      S.rot[i * 4] = rd(offs.rot_1, b);
+      S.rot[i * 4 + 1] = rd(offs.rot_2, b);
+      S.rot[i * 4 + 2] = rd(offs.rot_3, b);
+    } else {
+      S.rot[i * 4 + 3] = 1;
+    }
+  }
+  if (!hasScale) fillPointCloudScale(S);
+  S.kind = hasScale && hasRot ? '3DGS PLY' : 'point-cloud PLY';
+  return S;
+}
+
+/** Point clouds (no scale_*): estimate a splat radius from point density. */
+function fillPointCloudScale(S) {
+  const b = new THREE.Box3();
+  const v = new THREE.Vector3();
+  const step = Math.max(1, Math.floor(S.n / 50000));
+  for (let i = 0; i < S.n; i += step) b.expandByPoint(v.fromArray(S.pos, i * 3));
+  const size = b.getSize(new THREE.Vector3());
+  const area = Math.max(1e-6, size.x * size.y + size.y * size.z + size.x * size.z);
+  const r = Math.max(1e-4, Math.sqrt(area / Math.max(1, S.n)) * 0.7);
+  S.scale.fill(r);
+}
+
+/** SuperSplat / PlayCanvas "compressed.ply" (chunk + packed vertex elements). */
+function parseCompressedPly(u8, hdr) {
+  const chunkEl = hdr.elements.find((e) => e.name === 'chunk');
+  const vtxEl = hdr.elements.find((e) => e.name === 'vertex');
+  if (!chunkEl || !vtxEl) throw new Error('Compressed PLY missing chunk / vertex data');
+  const chunkL = elementLayout(chunkEl);
+  const vtxL = elementLayout(vtxEl);
+  let off = hdr.headerLen;
+  const starts = {};
+  for (const e of hdr.elements) { starts[e.name] = off; off += elementLayout(e).stride * e.count; }
+  const cdv = new DataView(u8.buffer, u8.byteOffset + starts.chunk, chunkL.stride * chunkEl.count);
+  const vdv = new DataView(u8.buffer, u8.byteOffset + starts.vertex, vtxL.stride * vtxEl.count);
+  const cf = (ci, name) => (chunkL.offs[name] ? cdv.getFloat32(ci * chunkL.stride + chunkL.offs[name].off, true) : null);
+  const vu = (i, name) => vdv.getUint32(i * vtxL.stride + vtxL.offs[name].off, true);
+  const un = (v, bits) => (v & ((1 << bits) - 1)) / ((1 << bits) - 1);
+  const lerp = (a, b, t) => a + (b - a) * t;
+  const n = vtxEl.count;
+  const S = allocSplats(n);
+  const norm = 1 / (Math.sqrt(2) * 0.5);
+  const hasColorRange = !!chunkL.offs.min_r;
+  for (let i = 0; i < n; i++) {
+    const ci = (i / 256) | 0;
+    const p = vu(i, 'packed_position');
+    S.pos[i * 3] = lerp(cf(ci, 'min_x'), cf(ci, 'max_x'), un(p >>> 21, 11));
+    S.pos[i * 3 + 1] = lerp(cf(ci, 'min_y'), cf(ci, 'max_y'), un(p >>> 11, 10));
+    S.pos[i * 3 + 2] = lerp(cf(ci, 'min_z'), cf(ci, 'max_z'), un(p, 11));
+    const s = vu(i, 'packed_scale');
+    S.scale[i * 3] = Math.exp(lerp(cf(ci, 'min_scale_x'), cf(ci, 'max_scale_x'), un(s >>> 21, 11)));
+    S.scale[i * 3 + 1] = Math.exp(lerp(cf(ci, 'min_scale_y'), cf(ci, 'max_scale_y'), un(s >>> 11, 10)));
+    S.scale[i * 3 + 2] = Math.exp(lerp(cf(ci, 'min_scale_z'), cf(ci, 'max_scale_z'), un(s, 11)));
+    const r = vu(i, 'packed_rotation');
+    const a = (un(r >>> 20, 10) - 0.5) * norm;
+    const bq = (un(r >>> 10, 10) - 0.5) * norm;
+    const c = (un(r, 10) - 0.5) * norm;
+    const m = Math.sqrt(Math.max(0, 1 - (a * a + bq * bq + c * c)));
+    const q = [[m, a, bq, c], [a, m, bq, c], [a, bq, m, c], [a, bq, c, m]][r >>> 30]; // x,y,z,w
+    S.rot.set(q, i * 4);
+    const col = vu(i, 'packed_color');
+    let cr = un(col >>> 24, 8), cg = un(col >>> 16, 8), cb = un(col >>> 8, 8);
+    if (hasColorRange) {
+      cr = lerp(cf(ci, 'min_r'), cf(ci, 'max_r'), cr);
+      cg = lerp(cf(ci, 'min_g'), cf(ci, 'max_g'), cg);
+      cb = lerp(cf(ci, 'min_b'), cf(ci, 'max_b'), cb);
+    }
+    S.rgba[i * 4] = clamp01(cr) * 255;
+    S.rgba[i * 4 + 1] = clamp01(cg) * 255;
+    S.rgba[i * 4 + 2] = clamp01(cb) * 255;
+    S.rgba[i * 4 + 3] = un(col, 8) * 255;
+  }
+  S.kind = 'compressed PLY';
+  return S;
+}
+
+/** antimatter15 .splat: 32 bytes = pos f32x3, scale f32x3, rgba u8x4, rot u8x4 (w,x,y,z) */
+function parseDotSplat(u8) {
+  const n = Math.floor(u8.byteLength / 32);
+  if (!n) throw new Error('Empty .splat file');
+  const f = new Float32Array(u8.buffer.slice(u8.byteOffset, u8.byteOffset + n * 32));
+  const S = allocSplats(n);
+  for (let i = 0; i < n; i++) {
+    const fb = i * 8, bb = i * 32;
+    S.pos[i * 3] = f[fb]; S.pos[i * 3 + 1] = f[fb + 1]; S.pos[i * 3 + 2] = f[fb + 2];
+    S.scale[i * 3] = f[fb + 3]; S.scale[i * 3 + 1] = f[fb + 4]; S.scale[i * 3 + 2] = f[fb + 5];
+    S.rgba[i * 4] = u8[bb + 24]; S.rgba[i * 4 + 1] = u8[bb + 25]; S.rgba[i * 4 + 2] = u8[bb + 26]; S.rgba[i * 4 + 3] = u8[bb + 27];
+    const qw = (u8[bb + 28] - 128) / 128, qx = (u8[bb + 29] - 128) / 128, qy = (u8[bb + 30] - 128) / 128, qz = (u8[bb + 31] - 128) / 128;
+    S.rot[i * 4] = qx; S.rot[i * 4 + 1] = qy; S.rot[i * 4 + 2] = qz; S.rot[i * 4 + 3] = qw;
+  }
+  S.kind = '.splat';
+  return S;
+}
+
+function parseSplatFile(bytes, ext) {
+  if (ext === 'splat') return parseDotSplat(bytes);
+  const hdr = parsePlyHeader(bytes);
+  if (hdr.format !== 'binary_little_endian') throw new Error(`PLY format "${hdr.format}" not supported (use binary_little_endian)`);
+  if (hdr.elements.some((e) => e.name === 'chunk')) return parseCompressedPly(bytes, hdr);
+  return parseStandardPly(bytes, hdr);
+}
+
+/** Builds GPU textures (centre, covariance, colour) + robust bounds + pick samples. Shared by duplicates. */
+function buildSplatData(S, meta) {
+  const n = S.n;
+  const rows = Math.max(1, Math.ceil(n / SPLAT_TEX_W));
+  if (rows > (renderer.capabilities.maxTextureSize || 8192)) throw new Error(`Too many splats (${n.toLocaleString()}) for this GPU`);
+  const centre = new Float32Array(SPLAT_TEX_W * rows * 4);
+  const covA = new Float32Array(SPLAT_TEX_W * rows * 4);
+  const covB = new Float32Array(SPLAT_TEX_W * rows * 4);
+  const colour = new Uint8Array(SPLAT_TEX_W * rows * 4);
+  for (let i = 0; i < n; i++) {
+    const x = S.pos[i * 3], y = S.pos[i * 3 + 1], z = S.pos[i * 3 + 2];
+    centre[i * 4] = x; centre[i * 4 + 1] = y; centre[i * 4 + 2] = z; centre[i * 4 + 3] = 1;
+    let qx = S.rot[i * 4], qy = S.rot[i * 4 + 1], qz = S.rot[i * 4 + 2], qw = S.rot[i * 4 + 3];
+    const ql = Math.hypot(qx, qy, qz, qw) || 1;
+    qx /= ql; qy /= ql; qz /= ql; qw /= ql;
+    const sx = S.scale[i * 3], sy = S.scale[i * 3 + 1], sz = S.scale[i * 3 + 2];
+    // R (row-major)
+    const r00 = 1 - 2 * (qy * qy + qz * qz), r01 = 2 * (qx * qy - qw * qz), r02 = 2 * (qx * qz + qw * qy);
+    const r10 = 2 * (qx * qy + qw * qz), r11 = 1 - 2 * (qx * qx + qz * qz), r12 = 2 * (qy * qz - qw * qx);
+    const r20 = 2 * (qx * qz - qw * qy), r21 = 2 * (qy * qz + qw * qx), r22 = 1 - 2 * (qx * qx + qy * qy);
+    // M = R * S ; Sigma = M M^T
+    const m00 = r00 * sx, m01 = r01 * sy, m02 = r02 * sz;
+    const m10 = r10 * sx, m11 = r11 * sy, m12 = r12 * sz;
+    const m20 = r20 * sx, m21 = r21 * sy, m22 = r22 * sz;
+    covA[i * 4] = m00 * m00 + m01 * m01 + m02 * m02;
+    covA[i * 4 + 1] = m00 * m10 + m01 * m11 + m02 * m12;
+    covA[i * 4 + 2] = m00 * m20 + m01 * m21 + m02 * m22;
+    covA[i * 4 + 3] = m10 * m10 + m11 * m11 + m12 * m12;
+    covB[i * 4] = m10 * m20 + m11 * m21 + m12 * m22;
+    covB[i * 4 + 1] = m20 * m20 + m21 * m21 + m22 * m22;
+    colour[i * 4] = S.rgba[i * 4]; colour[i * 4 + 1] = S.rgba[i * 4 + 1];
+    colour[i * 4 + 2] = S.rgba[i * 4 + 2]; colour[i * 4 + 3] = S.rgba[i * 4 + 3];
+  }
+  const mk = (arr, type) => {
+    const t = new THREE.DataTexture(arr, SPLAT_TEX_W, rows, THREE.RGBAFormat, type);
+    t.minFilter = t.magFilter = THREE.NearestFilter;
+    t.generateMipmaps = false;
+    t.needsUpdate = true;
+    splatTextures.add(t);
+    return t;
+  };
+  // Robust bounds (ignore far floaters) from a sample of visible splats
+  const step = Math.max(1, Math.floor(n / 120000));
+  const xs = [], ys = [], zs = [];
+  for (let i = 0; i < n; i += step) {
+    if (S.rgba[i * 4 + 3] < 25) continue;
+    xs.push(S.pos[i * 3]); ys.push(S.pos[i * 3 + 1]); zs.push(S.pos[i * 3 + 2]);
+  }
+  if (!xs.length) for (let i = 0; i < n; i += step) { xs.push(S.pos[i * 3]); ys.push(S.pos[i * 3 + 1]); zs.push(S.pos[i * 3 + 2]); }
+  const pct = (arr, p) => { const s = Float32Array.from(arr).sort(); return s[Math.min(s.length - 1, Math.max(0, Math.floor(s.length * p)))]; };
+  const box = new THREE.Box3(
+    new THREE.Vector3(pct(xs, 0.01), pct(ys, 0.01), pct(zs, 0.01)),
+    new THREE.Vector3(pct(xs, 0.99), pct(ys, 0.99), pct(zs, 0.99))
+  );
+  // Pick samples (opaque splats only) for click-selection
+  const pickStep = Math.max(1, Math.floor(n / 60000));
+  const pick = [];
+  for (let i = 0; i < n; i += pickStep) if (S.rgba[i * 4 + 3] > 80) pick.push(S.pos[i * 3], S.pos[i * 3 + 1], S.pos[i * 3 + 2]);
+  return {
+    id: newId(),
+    n,
+    pos: S.pos,
+    texCentre: mk(centre, THREE.FloatType),
+    texCovA: mk(covA, THREE.FloatType),
+    texCovB: mk(covB, THREE.FloatType),
+    texColour: mk(colour, THREE.UnsignedByteType),
+    box,
+    pick: new Float32Array(pick),
+    kind: S.kind,
+    ...meta, // bytes, ext, fileName
+  };
+}
+
+const SPLAT_VS = /* glsl */ `
+precision highp float; precision highp int; precision highp sampler2D;
+uniform mat4 modelViewMatrix; uniform mat4 projectionMatrix;
+uniform sampler2D uCentre; uniform sampler2D uCovA; uniform sampler2D uCovB; uniform sampler2D uColour;
+uniform vec2 uViewport; uniform vec2 uFocal; uniform float uScale; uniform float uOpacity;
+in vec3 position; in float splatIndex;
+out vec4 vColour; out vec2 vUv;
+void main() {
+  int idx = int(splatIndex + 0.5);
+  int tw = textureSize(uCentre, 0).x;
+  ivec2 tc = ivec2(idx % tw, idx / tw);
+  vec3 c = texelFetch(uCentre, tc, 0).xyz;
+  vec4 cam = modelViewMatrix * vec4(c, 1.0);
+  vec4 clip = projectionMatrix * cam;
+  float lim = 1.2 * clip.w;
+  if (cam.z > -0.01 || clip.x < -lim || clip.x > lim || clip.y < -lim || clip.y > lim) { gl_Position = vec4(0.0, 0.0, 2.0, 1.0); return; }
+  vec4 a = texelFetch(uCovA, tc, 0);
+  vec4 b = texelFetch(uCovB, tc, 0);
+  mat3 Vrk = mat3(a.x, a.y, a.z, a.y, a.w, b.x, a.z, b.x, b.y) * (uScale * uScale);
+  float iz = 1.0 / -cam.z;
+  // columns = rows of the projection Jacobian (pixels per view-space unit)
+  mat3 Jt = mat3(uFocal.x * iz, 0.0, uFocal.x * cam.x * iz * iz,
+                 0.0, uFocal.y * iz, uFocal.y * cam.y * iz * iz,
+                 0.0, 0.0, 0.0);
+  mat3 T = transpose(mat3(modelViewMatrix)) * Jt;
+  mat3 cov = transpose(T) * Vrk * T;
+  float c00 = cov[0][0] + 0.3, c11 = cov[1][1] + 0.3, c01 = cov[0][1];
+  float mid = 0.5 * (c00 + c11);
+  float rad = length(vec2(0.5 * (c00 - c11), c01));
+  float l1 = mid + rad, l2 = max(mid - rad, 0.1);
+  vec2 dir = abs(c01) < 1e-8 ? (c00 >= c11 ? vec2(1.0, 0.0) : vec2(0.0, 1.0)) : normalize(vec2(c01, l1 - c00));
+  vec2 major = min(3.0 * sqrt(l1), 2048.0) * dir;
+  vec2 minor = min(3.0 * sqrt(l2), 2048.0) * vec2(dir.y, -dir.x);
+  vec2 ndc = clip.xy / clip.w;
+  vec2 offPx = position.x * major + position.y * minor;
+  gl_Position = vec4((ndc + offPx * 2.0 / uViewport) * clip.w, clip.z, clip.w);
+  vUv = position.xy * 3.0;
+  vec4 col = texelFetch(uColour, tc, 0);
+  vColour = vec4(col.rgb, col.a * uOpacity);
+}`;
+const SPLAT_FS = /* glsl */ `
+precision highp float;
+in vec4 vColour; in vec2 vUv;
+out vec4 fragColour;
+void main() {
+  float d = dot(vUv, vUv);
+  if (d > 9.0) discard;
+  float alpha = min(0.99, vColour.a * exp(-0.5 * d));
+  if (alpha < 1.0 / 255.0) discard;
+  fragColour = vec4(vColour.rgb * alpha, alpha);
+}`;
+
+const _splatSize = new THREE.Vector2();
+const _mv = new THREE.Matrix4();
+const _inv = new THREE.Matrix4();
+const _ray = new THREE.Ray();
+const _pt = new THREE.Vector3();
+
+function createSplatMesh(data) {
+  const geo = new THREE.InstancedBufferGeometry();
+  geo.setAttribute('position', new THREE.BufferAttribute(new Float32Array([-1, -1, 0, 1, -1, 0, 1, 1, 0, -1, 1, 0]), 3));
+  geo.setIndex([0, 1, 2, 0, 2, 3]);
+  const order = new Float32Array(data.n);
+  for (let i = 0; i < data.n; i++) order[i] = i;
+  const idxAttr = new THREE.InstancedBufferAttribute(order, 1);
+  idxAttr.setUsage(THREE.DynamicDrawUsage);
+  geo.setAttribute('splatIndex', idxAttr);
+  geo.instanceCount = data.n;
+  geo.boundingBox = data.box.clone();
+  geo.boundingSphere = data.box.getBoundingSphere(new THREE.Sphere());
+  const mat = new THREE.RawShaderMaterial({
+    glslVersion: THREE.GLSL3,
+    vertexShader: SPLAT_VS,
+    fragmentShader: SPLAT_FS,
+    uniforms: {
+      uCentre: { value: data.texCentre }, uCovA: { value: data.texCovA }, uCovB: { value: data.texCovB }, uColour: { value: data.texColour },
+      uViewport: { value: new THREE.Vector2(1, 1) }, uFocal: { value: new THREE.Vector2(1, 1) },
+      uScale: { value: 1 }, uOpacity: { value: 1 },
+    },
+    transparent: true,
+    depthTest: true,
+    depthWrite: false,
+    side: THREE.DoubleSide,
+    blending: THREE.CustomBlending,
+    blendSrc: THREE.OneFactor, blendDst: THREE.OneMinusSrcAlphaFactor,
+    blendSrcAlpha: THREE.OneFactor, blendDstAlpha: THREE.OneMinusSrcAlphaFactor,
+  });
+  const mesh = new THREE.Mesh(geo, mat);
+  mesh.name = 'GaussianSplat';
+  mesh.frustumCulled = false;
+  mesh.castShadow = false;
+  mesh.receiveShadow = false;
+  mesh.renderOrder = 10;
+  mesh.userData.isSplat = true;
+  mesh.__splat = { data, keys: new Float32Array(data.n), buckets: new Uint32Array(data.n), counts: new Uint32Array(65536), lastKey: '' };
+  // Viewport + focal in pixels (works for live view AND cropped/hi-res screenshots)
+  mesh.onBeforeRender = (r, _s, cam) => {
+    const rt = r.getRenderTarget();
+    if (rt) _splatSize.set(rt.width, rt.height); else r.getDrawingBufferSize(_splatSize);
+    const u = mat.uniforms;
+    u.uViewport.value.copy(_splatSize);
+    u.uFocal.value.set(cam.projectionMatrix.elements[0] * _splatSize.x * 0.5, cam.projectionMatrix.elements[5] * _splatSize.y * 0.5);
+    mat.uniformsNeedUpdate = true;
+  };
+  // Click-picking against sampled splat centres (not the quad geometry)
+  mesh.raycast = (raycaster, intersects) => {
+    if (!data.pick.length) return;
+    _inv.copy(mesh.matrixWorld).invert();
+    _ray.copy(raycaster.ray).applyMatrix4(_inv);
+    const o = _ray.origin, d = _ray.direction.normalize();
+    const big = data.box.getSize(_pt).length();
+    if (!_ray.intersectsBox(data.box.clone().expandByScalar(big * 0.02))) return;
+    const P = data.pick;
+    let bestT = Infinity;
+    for (let i = 0; i < P.length; i += 3) {
+      const px = P[i] - o.x, py = P[i + 1] - o.y, pz = P[i + 2] - o.z;
+      const t = px * d.x + py * d.y + pz * d.z;
+      if (t <= 0 || t >= bestT) continue;
+      const d2 = px * px + py * py + pz * pz - t * t;
+      const thr = t * 0.012 + big * 0.002;
+      if (d2 < thr * thr) bestT = t;
+    }
+    if (bestT === Infinity) return;
+    const local = _ray.at(bestT, new THREE.Vector3());
+    const world = local.applyMatrix4(mesh.matrixWorld);
+    intersects.push({ distance: raycaster.ray.origin.distanceTo(world), point: world, object: mesh });
+  };
+  splatMeshes.add(mesh);
+  return mesh;
+}
+
+/** Back-to-front counting sort, only when this splat's view matrix changed. */
+function sortSplatMesh(mesh, cam) {
+  const st = mesh.__splat;
+  _mv.multiplyMatrices(cam.matrixWorldInverse, mesh.matrixWorld);
+  const e = _mv.elements;
+  const key = `${e[2].toFixed(4)},${e[6].toFixed(4)},${e[10].toFixed(4)},${e[14].toFixed(3)}`;
+  if (key === st.lastKey) return;
+  st.lastKey = key;
+  const { pos, n } = st.data;
+  const { keys, buckets, counts } = st;
+  const m2 = e[2], m6 = e[6], m10 = e[10], m14 = e[14];
+  let mn = Infinity, mx = -Infinity;
+  for (let i = 0; i < n; i++) {
+    const z = m2 * pos[i * 3] + m6 * pos[i * 3 + 1] + m10 * pos[i * 3 + 2] + m14;
+    keys[i] = z;
+    if (z < mn) mn = z;
+    if (z > mx) mx = z;
+  }
+  const sc = 65535 / Math.max(1e-9, mx - mn);
+  counts.fill(0);
+  for (let i = 0; i < n; i++) { const bk = ((keys[i] - mn) * sc) | 0; buckets[i] = bk; counts[bk]++; }
+  let sum = 0;
+  for (let b = 0; b < 65536; b++) { const c = counts[b]; counts[b] = sum; sum += c; }
+  const attr = mesh.geometry.getAttribute('splatIndex');
+  const out = attr.array;
+  for (let i = 0; i < n; i++) out[counts[buckets[i]]++] = i; // most negative z (farthest) first
+  attr.needsUpdate = true;
+}
+// Runs before three uploads attributes for this render() call -> correct for viewport, screenshots, scenes
+scene.onBeforeRender = (_r, _s, cam) => {
+  for (const m of splatMeshes) {
+    let vis = true, top = m;
+    for (let o = m; o; o = o.parent) { if (!o.visible) { vis = false; break; } top = o; }
+    if (vis && top === scene) sortSplatMesh(m, cam);
+  }
+};
+
+/** Wrapper group (pivot = bottom-centre, real scale, chosen up-axis). */
+function makeSplatGroup(data, opts) {
+  const mesh = createSplatMesh(data);
+  const units = opts.importUnits || 'm';
+  const up = SPLAT_UP_ROT[opts.splatUp] ? opts.splatUp : 'ydown';
+  mesh.rotation.set(...SPLAT_UP_ROT[up]);
+  mesh.scale.setScalar(UNIT_TO_M[units] || 1);
+  const wrap = new THREE.Group();
+  wrap.add(mesh);
+  wrap.updateMatrixWorld(true);
+  const b = new THREE.Box3().setFromObject(wrap);
+  if (!b.isEmpty()) {
+    const c = b.getCenter(new THREE.Vector3());
+    mesh.position.x -= c.x;
+    mesh.position.z -= c.z;
+    mesh.position.y -= b.min.y;
+  }
+  wrap.userData.kind = 'splat';
+  wrap.userData.importUnits = units;
+  wrap.userData.splatUp = up;
+  wrap.userData.splatSize = opts.splatSize ?? 1;
+  wrap.userData.splatOpacity = opts.splatOpacity ?? 1;
+  mesh.material.uniforms.uScale.value = wrap.userData.splatSize;
+  mesh.material.uniforms.uOpacity.value = wrap.userData.splatOpacity;
+  splatStore.set(wrap, { data });
+  return wrap;
+}
+const isSplatObj = (o) => o?.userData?.kind === 'splat';
+function splatMeshOf(o) {
+  let found = null;
+  o.traverse((c) => { if (!found && c.userData?.isSplat) found = c; });
+  return found;
+}
+function applySplatLook(o) {
+  const m = splatMeshOf(o);
+  if (!m) return;
+  m.material.uniforms.uScale.value = +o.userData.splatSize || 1;
+  m.material.uniforms.uOpacity.value = o.userData.splatOpacity ?? 1;
+}
+
+async function importSplatFile(file, ext) {
+  toast(`Reading ${file.name} (${(file.size / 1048576).toFixed(1)} MB)…`, 'info', 20000);
+  await sleep(30);
+  const bytes = new Uint8Array(await file.arrayBuffer());
+  const S = parseSplatFile(bytes, ext);
+  const data = buildSplatData(S, { bytes, ext, fileName: file.name });
+  const wrap = makeSplatGroup(data, { importUnits: settings.importUnits, splatUp: settings.splatUp });
+  const obj = registerObject(wrap, file.name.replace(/\.(ply|splat)$/i, ''));
+  const s = getBaseSize(obj).multiplyScalar(1000);
+  toast(`Imported ${obj.name}: ${data.n.toLocaleString()} splats (${data.kind}) · ${fmt(s.x)} × ${fmt(s.y)} × ${fmt(s.z)} mm`, 'ok', 7000);
+  focusSelected();
+}
+
+
 function setSunAzimuth(deg) {
   const az = THREE.MathUtils.degToRad(deg);
   const el = THREE.MathUtils.degToRad(50);
@@ -745,9 +1260,22 @@ function ensureCannyRT(w, h) {
 function isCanny() {
   return settings.displayMode === 'canny';
 }
+function isDepth() {
+  return settings.displayMode === 'depth';
+}
+function isFreezeMode() {
+  return isCanny() || isDepth();
+}
 
 const cannyFreezeEl = $('cannyFreeze');
 const cannyBusyEl = $('cannyBusy');
+const depthSliderGroup = $('depthSliderGroup');
+const depthDistanceEl = $('depthDistance');
+const depthDistanceVal = $('depthDistanceVal');
+
+/** Raw linear-depth buffer for the frozen depth map (slider remaps without re-capture). */
+let depthFreezeRaw = null; // { w, h, linear: Float32Array, minZ, maxZ }
+let depthDistance = 50; // 0..100 slider
 
 function syncDisplayModeUI() {
   root.querySelectorAll('[data-display]').forEach((b) => {
@@ -758,9 +1286,14 @@ function syncDisplayModeUI() {
     if (!b) return;
     b.disabled = cannyFrozen || cannyGenerating;
   });
+  if (depthSliderGroup) depthSliderGroup.hidden = !(isDepth() && cannyFrozen);
+  if (depthDistanceEl && depthDistanceVal) {
+    depthDistanceEl.value = String(depthDistance);
+    depthDistanceVal.textContent = String(depthDistance);
+  }
 }
 
-/** Block orbit / gizmo / picking while Canny freeze is up (option a). */
+/** Block orbit / gizmo / picking while Canny/Depth freeze is up. */
 function setCannyInteractionLocked(lock) {
   if (lock) {
     orbitWasEnabled = orbit.enabled;
@@ -773,18 +1306,23 @@ function setCannyInteractionLocked(lock) {
       cannyFreezeEl.setAttribute('aria-hidden', 'false');
     }
   } else {
-    orbit.enabled = orbitWasEnabled;
+    // Always fully unlock — never leave orbit stuck off
+    cannyFrozen = false;
+    cannyGenerating = false;
+    cannyFreezeBlob = null;
+    depthFreezeRaw = null;
+    orbit.enabled = true;
     tc.enabled = true;
     viewport.classList.remove('canny-frozen');
     if (cannyFreezeEl) {
       cannyFreezeEl.hidden = true;
       cannyFreezeEl.setAttribute('aria-hidden', 'true');
-      const ctx = cannyFreezeEl.getContext('2d');
-      if (ctx) ctx.clearRect(0, 0, cannyFreezeEl.width, cannyFreezeEl.height);
+      try {
+        const ctx = cannyFreezeEl.getContext('2d');
+        if (ctx) ctx.clearRect(0, 0, cannyFreezeEl.width || 1, cannyFreezeEl.height || 1);
+      } catch { /* ignore */ }
     }
-    cannyFrozen = false;
-    cannyFreezeBlob = null;
-    // restore gizmo if something is selected
+    if (depthSliderGroup) depthSliderGroup.hidden = true;
     syncSelectionGizmo();
   }
   syncDisplayModeUI();
@@ -800,7 +1338,7 @@ function showCannyBusy(on, msg) {
 }
 
 /**
- * Paint Canny result into the freeze overlay.
+ * Paint freeze result into the overlay.
  * Image is the EXACT export frame (e.g. 1:1 crop) letterboxed on black inside the viewport.
  */
 function showCannyFreeze(srcCanvas) {
@@ -817,14 +1355,21 @@ function showCannyFreeze(srcCanvas) {
   ctx.fillStyle = '#000';
   ctx.fillRect(0, 0, cannyFreezeEl.width, cannyFreezeEl.height);
 
-  // Fit the aspect-cropped Canny image into the on-screen frame guide rect
   const fr = frameRect(vw, vh);
   const fx = fr.x * dpr, fy = fr.y * dpr, fw = fr.w * dpr, fh = fr.h * dpr;
-  // contain src into frame rect (src is already the correct aspect)
+  // Smooth upscale (especially important for depth — avoids blocky pixels)
+  ctx.imageSmoothingEnabled = true;
+  ctx.imageSmoothingQuality = 'high';
   ctx.drawImage(srcCanvas, fx, fy, fw, fh);
 
-  cannyFrozen = true;
-  setCannyInteractionLocked(true);
+  // Only run full lock once; slider re-paints should not re-stash orbit state
+  if (!cannyFrozen) {
+    cannyFrozen = true;
+    setCannyInteractionLocked(true);
+  } else {
+    cannyFrozen = true;
+    if (cannyFreezeEl) cannyFreezeEl.hidden = false;
+  }
 }
 
 /**
@@ -835,7 +1380,6 @@ function captureViewportShadedCanvas() {
   const vw = Math.max(1, viewport.clientWidth);
   const vh = Math.max(1, viewport.clientHeight);
   const fr = frameRect(vw, vh);
-  // Use export resolution, but cap long edge for pure-JS Canny speed
   let { w, h } = shotPixelSize();
   const MAX = 1600;
   const long = Math.max(w, h);
@@ -851,7 +1395,6 @@ function captureViewportShadedCanvas() {
   const prevMode = settings.displayMode;
 
   settings.displayMode = 'shaded';
-  // Crop camera to the frame guide (1:1 etc.) — identical to captureCanvas()
   camera.aspect = vw / vh;
   camera.setViewOffset(vw, vh, fr.x, fr.y, fr.w, fr.h);
   camera.updateProjectionMatrix();
@@ -874,15 +1417,291 @@ function captureViewportShadedCanvas() {
   return out;
 }
 
+/* ---- Depth map freeze (same workflow as Canny) ---- */
+// View-space distance packed into 16-bit RG for smooth gradients (no 8-bit contour rings)
+const depthVisUniforms = { uNear: { value: 0.01 }, uFar: { value: 2000 } };
+const depthVisMat = new THREE.ShaderMaterial({
+  uniforms: depthVisUniforms,
+  side: THREE.FrontSide, // avoid back-face “extra lines”
+  toneMapped: false,
+  depthTest: true,
+  depthWrite: true,
+  polygonOffset: true, // reduce z-fight contour seams on coplanar faces
+  polygonOffsetFactor: 1,
+  polygonOffsetUnits: 1,
+  vertexShader: /* glsl */ `
+    varying float vViewZ;
+    void main() {
+      vec4 mv = modelViewMatrix * vec4(position, 1.0);
+      vViewZ = -mv.z;
+      gl_Position = projectionMatrix * mv;
+    }
+  `,
+  fragmentShader: /* glsl */ `
+    precision highp float;
+    uniform float uNear;
+    uniform float uFar;
+    varying float vViewZ;
+    void main() {
+      float t = clamp((vViewZ - uNear) / max(uFar - uNear, 1e-4), 0.0, 1.0);
+      // 16-bit pack into R/G (256× finer than single-channel 8-bit)
+      float hi = floor(t * 255.0);
+      float lo = floor(fract(t * 255.0) * 255.0);
+      gl_FragColor = vec4(hi / 255.0, lo / 255.0, 0.0, 1.0);
+    }
+  `,
+});
+
+let depthRT = null;
+function ensureDepthRT(w, h) {
+  if (depthRT && depthRT.width === w && depthRT.height === h) return depthRT;
+  if (depthRT) { depthRT.dispose(); depthRT = null; }
+  depthRT = new THREE.WebGLRenderTarget(w, h, {
+    minFilter: THREE.LinearFilter,
+    magFilter: THREE.LinearFilter,
+    type: THREE.UnsignedByteType,
+    format: THREE.RGBAFormat,
+    depthBuffer: true,
+    stencilBuffer: false,
+  });
+  return depthRT;
+}
+
+/** Mild separable blur on depth metres — kills quantization rings / firefly seams. */
+function blurDepthBuf(src, w, h, radius = 1) {
+  const tmp = new Float32Array(w * h);
+  const out = new Float32Array(w * h);
+  const r = Math.max(1, radius | 0);
+  // horizontal
+  for (let y = 0; y < h; y++) {
+    for (let x = 0; x < w; x++) {
+      let sum = 0, wt = 0;
+      for (let k = -r; k <= r; k++) {
+        const xx = Math.min(w - 1, Math.max(0, x + k));
+        const wgt = r + 1 - Math.abs(k);
+        sum += src[y * w + xx] * wgt;
+        wt += wgt;
+      }
+      tmp[y * w + x] = sum / wt;
+    }
+  }
+  // vertical
+  for (let y = 0; y < h; y++) {
+    for (let x = 0; x < w; x++) {
+      let sum = 0, wt = 0;
+      for (let k = -r; k <= r; k++) {
+        const yy = Math.min(h - 1, Math.max(0, y + k));
+        const wgt = r + 1 - Math.abs(k);
+        sum += tmp[yy * w + x] * wgt;
+        wt += wgt;
+      }
+      out[y * w + x] = sum / wt;
+    }
+  }
+  return out;
+}
+
 /**
- * Enter Canny: freeze current scene with OpenCV line art. Interaction blocked.
- * Leave Canny: unlock and return to live shaded 3D.
+ * Capture linear view-space depth (metres) for the export frame.
+ * Higher res + 16-bit pack + slight blur → smooth depth, no pixel blocks / rings.
+ */
+function captureDepthRaw() {
+  const vw = Math.max(1, viewport.clientWidth);
+  const vh = Math.max(1, viewport.clientHeight);
+  const fr = frameRect(vw, vh);
+  // Prefer export resolution; allow up to 2048 for clean depth (still fast)
+  let { w, h } = shotPixelSize();
+  const MAX = 2048;
+  const long = Math.max(w, h);
+  if (long > MAX) {
+    const s = MAX / long;
+    w = Math.max(1, Math.round(w * s));
+    h = Math.max(1, Math.round(h * s));
+  }
+  // Never go below frame CSS size if export res is tiny
+  w = Math.max(w, Math.min(2048, Math.round(fr.w)));
+  h = Math.max(h, Math.min(2048, Math.round(fr.h)));
+  // keep aspect
+  const ar = fr.w / Math.max(1e-6, fr.h);
+  if (w / h > ar) w = Math.max(1, Math.round(h * ar));
+  else h = Math.max(1, Math.round(w / ar));
+
+  const prevPR = renderer.getPixelRatio();
+  const prevSize = renderer.getSize(new THREE.Vector2());
+  const prevAspect = camera.aspect;
+  const prevBg = scene.background;
+  const prevOverride = scene.overrideMaterial;
+  const prevGrid = grid ? grid.visible : false;
+  const prevGround = ground.visible;
+  const prevTone = renderer.toneMapping;
+  const prevOut = renderer.outputColorSpace;
+  const prevTarget = renderer.getRenderTarget();
+  const prevAuto = renderer.autoClear;
+  const helperVis = [...selectionHelpers.values()].map((hh) => [hh, hh.visible]);
+  const prevTc = tcHelper.visible;
+
+  camera.aspect = vw / vh;
+  camera.setViewOffset(vw, vh, fr.x, fr.y, fr.w, fr.h);
+  camera.updateProjectionMatrix();
+
+  // Pack only over what the camera can see of the scene (tight range = less banding)
+  let packNear = camera.near;
+  let packFar = camera.far;
+  try {
+    const box = sceneBox();
+    if (!box.isEmpty()) {
+      const c = box.getCenter(new THREE.Vector3());
+      const size = box.getSize(new THREE.Vector3());
+      const r = size.length() * 0.5;
+      const dist = camera.position.distanceTo(c);
+      packNear = Math.max(camera.near, dist - r * 1.15);
+      packFar = Math.min(camera.far, dist + r * 1.35);
+      if (packFar <= packNear + 0.05) {
+        packNear = camera.near;
+        packFar = Math.max(camera.near * 20, dist + r * 2);
+      }
+    }
+  } catch { /* defaults */ }
+
+  depthVisUniforms.uNear.value = packNear;
+  depthVisUniforms.uFar.value = packFar;
+
+  const rt = ensureDepthRT(w, h);
+  if (grid) grid.visible = false;
+  ground.visible = false;
+  tcHelper.visible = false;
+  selectionHelpers.forEach((hh) => { hh.visible = false; });
+  scene.background = null;
+  scene.overrideMaterial = depthVisMat;
+  renderer.toneMapping = THREE.NoToneMapping;
+  renderer.outputColorSpace = THREE.LinearSRGBColorSpace;
+  renderer.setRenderTarget(rt);
+  renderer.setClearColor(0xffffff, 1); // empty = max far
+  renderer.autoClear = true;
+  renderer.clear(true, true, true);
+  renderer.render(scene, camera);
+
+  const pixels = new Uint8Array(w * h * 4);
+  renderer.readRenderTargetPixels(rt, 0, 0, w, h, pixels);
+
+  renderer.setRenderTarget(prevTarget);
+  scene.background = prevBg;
+  scene.overrideMaterial = prevOverride;
+  if (grid) grid.visible = prevGrid;
+  ground.visible = prevGround;
+  tcHelper.visible = prevTc;
+  helperVis.forEach(([hh, v]) => { hh.visible = v; });
+  renderer.toneMapping = prevTone;
+  renderer.outputColorSpace = prevOut;
+  renderer.autoClear = prevAuto;
+  camera.clearViewOffset();
+  camera.aspect = prevAspect;
+  camera.updateProjectionMatrix();
+  renderer.setPixelRatio(prevPR);
+  renderer.setSize(prevSize.x, prevSize.y, false);
+  renderDisplay(camera);
+
+  const near = packNear;
+  const far = packFar;
+  const zRaw = new Float32Array(w * h);
+  let minZ = Infinity, maxZ = 0;
+  for (let y = 0; y < h; y++) {
+    for (let x = 0; x < w; x++) {
+      const srcY = h - 1 - y;
+      const p = (srcY * w + x) * 4;
+      // unpack 16-bit RG
+      const t = (pixels[p] + pixels[p + 1] / 255) / 255;
+      const z = near + t * (far - near);
+      zRaw[y * w + x] = z;
+      if (t < 0.999) {
+        if (z < minZ) minZ = z;
+        if (z > maxZ) maxZ = z;
+      }
+    }
+  }
+  if (!Number.isFinite(minZ) || maxZ <= minZ) {
+    minZ = near;
+    maxZ = Math.max(near * 20, far * 0.5);
+  }
+  // Soft blur removes residual contour rings without soft-focusing the whole map
+  const zBuf = blurDepthBuf(zRaw, w, h, 1);
+  const pad = (maxZ - minZ) * 0.03;
+  minZ = Math.max(near, minZ - pad);
+  maxZ = maxZ + pad;
+  return { w, h, zBuf, minZ, maxZ, near, far };
+}
+
+/**
+ * Linear depth (metres) → soft grayscale (near = white, far = black).
+ * Smooth continuous shading (no hard isolines). slider = distance falloff.
+ */
+function depthRawToCanvas(raw, slider) {
+  const { w, h, zBuf, minZ, maxZ } = raw;
+  const t = Math.max(0, Math.min(100, +slider)) / 100;
+
+  const span = Math.max(1e-4, maxZ - minZ);
+  const nearUse = minZ;
+  const farUse = minZ + span * (0.4 + t * 0.85);
+  const range = Math.max(1e-4, farUse - nearUse);
+  // Gentle curve — avoid posterization that draws “extra lines”
+  const gamma = 0.85 + (1 - t) * 0.25;
+
+  // Work float grayscale first, then mild blur again for final smoothness
+  const gray = new Float32Array(w * h);
+  const emptyFar = raw.far * 0.998;
+  for (let i = 0; i < w * h; i++) {
+    const z = zBuf[i];
+    if (z >= emptyFar) {
+      gray[i] = 0;
+    } else {
+      let u = (z - nearUse) / range;
+      u = Math.max(0, Math.min(1, u));
+      gray[i] = Math.pow(1 - u, gamma);
+    }
+  }
+  const smooth = blurDepthBuf(gray, w, h, 1);
+
+  const out = document.createElement('canvas');
+  out.width = w;
+  out.height = h;
+  const ctx = out.getContext('2d');
+  const img = ctx.createImageData(w, h);
+  const d = img.data;
+  // tiny ordered dither (~1 level) hides remaining 8-bit display banding
+  for (let y = 0; y < h; y++) {
+    for (let x = 0; x < w; x++) {
+      const i = y * w + x;
+      const bayer = ((x & 1) * 2 + (y & 1)) / 4 - 0.375; // -0.375..0.375
+      let g = smooth[i] * 255 + bayer;
+      g = Math.max(0, Math.min(255, Math.round(g)));
+      const p = i * 4;
+      d[p] = d[p + 1] = d[p + 2] = g;
+      d[p + 3] = 255;
+    }
+  }
+  ctx.putImageData(img, 0, 0);
+  return out;
+}
+
+async function refreshDepthFreezeFromSlider() {
+  if (!depthFreezeRaw || !cannyFrozen || !isDepth()) return;
+  const canvas = depthRawToCanvas(depthFreezeRaw, depthDistance);
+  cannyFreezeBlob = await new Promise((res) => canvas.toBlob((b) => res(b), 'image/png'));
+  showCannyFreeze(canvas);
+}
+
+/**
+ * Enter Canny or Depth freeze. Leave via Shaded.
+ * Canny = edge still; Depth = grayscale depth still + distance slider.
  */
 async function setDisplayMode(mode) {
-  if (mode !== 'shaded' && mode !== 'canny') return;
+  if (mode !== 'shaded' && mode !== 'canny' && mode !== 'depth') return;
   if (cannyGenerating) return;
 
   if (mode === 'shaded') {
+    // Always allow leaving freeze (even if a job was mid-flight)
+    cannyGenerating = false;
+    if (cannyBusyEl) cannyBusyEl.hidden = true;
     settings.displayMode = 'shaded';
     saveSettings();
     setCannyInteractionLocked(false);
@@ -892,40 +1711,71 @@ async function setDisplayMode(mode) {
     return;
   }
 
-  // --- Canny: static OpenCV freeze of the current viewport ---
-  if (settings.displayMode === 'canny' && cannyFrozen) {
-    // already frozen — keep it
+  // Already frozen in the same mode — keep it
+  if (settings.displayMode === mode && cannyFrozen) {
     syncDisplayModeUI();
     return;
   }
 
-  showCannyBusy(true, 'Capturing view…');
+  // Switching freeze type while already frozen: unlock first then re-freeze
+  if (cannyFrozen) {
+    setCannyInteractionLocked(false);
+  }
+
+  const isDepthMode = mode === 'depth';
+  showCannyBusy(true, isDepthMode ? 'Capturing depth…' : 'Capturing view…');
   try {
-    // Let the busy overlay paint before sync capture / edge work
     await new Promise((r) => requestAnimationFrame(() => requestAnimationFrame(r)));
-    const shaded = captureViewportShadedCanvas();
-    showCannyBusy(true, 'Detecting edges…');
-    await new Promise((r) => requestAnimationFrame(() => requestAnimationFrame(r)));
-    // Fast local pure-JS Canny (no WASM/CDN hang). Yield once so UI stays responsive.
-    await new Promise((r) => setTimeout(r, 0));
-    const edged = jsCannyCanvas(shaded);
-    cannyFreezeBlob = await new Promise((res) => edged.toBlob((b) => res(b), 'image/png'));
-    settings.displayMode = 'canny';
-    saveSettings();
-    applySettings();
-    showCannyFreeze(edged);
-    toast('Canny frozen — orbit/edit locked. Switch to Shaded to unlock.', 'ok', 4000);
+
+    if (isDepthMode) {
+      const raw = captureDepthRaw();
+      depthFreezeRaw = raw;
+      showCannyBusy(true, 'Building depth map…');
+      await new Promise((r) => requestAnimationFrame(() => requestAnimationFrame(r)));
+      await new Promise((r) => setTimeout(r, 0));
+      const depthCanvas = depthRawToCanvas(raw, depthDistance);
+      cannyFreezeBlob = await new Promise((res) => depthCanvas.toBlob((b) => res(b), 'image/png'));
+      settings.displayMode = 'depth';
+      saveSettings();
+      applySettings();
+      showCannyFreeze(depthCanvas);
+      toast('Depth frozen — drag Distance to adjust. Shaded unlocks editing.', 'ok', 4500);
+    } else {
+      const shaded = captureViewportShadedCanvas();
+      showCannyBusy(true, 'Detecting edges…');
+      await new Promise((r) => requestAnimationFrame(() => requestAnimationFrame(r)));
+      await new Promise((r) => setTimeout(r, 0));
+      const edged = jsCannyCanvas(shaded);
+      depthFreezeRaw = null;
+      cannyFreezeBlob = await new Promise((res) => edged.toBlob((b) => res(b), 'image/png'));
+      settings.displayMode = 'canny';
+      saveSettings();
+      applySettings();
+      showCannyFreeze(edged);
+      toast('Canny frozen — orbit/edit locked. Switch to Shaded to unlock.', 'ok', 4000);
+    }
   } catch (e) {
     console.error(e);
     settings.displayMode = 'shaded';
     saveSettings();
     setCannyInteractionLocked(false);
     applySettings();
-    toast(`Canny failed: ${e.message || e}`, 'error', 6000);
+    toast(`${isDepthMode ? 'Depth' : 'Canny'} failed: ${e.message || e}`, 'error', 6000);
   } finally {
     showCannyBusy(false);
     syncDisplayModeUI();
   }
+}
+
+// Depth distance slider — live remap of frozen depth (no re-capture)
+if (depthDistanceEl) {
+  const onDepthSlider = () => {
+    depthDistance = +depthDistanceEl.value || 50;
+    if (depthDistanceVal) depthDistanceVal.textContent = String(depthDistance);
+    refreshDepthFreezeFromSlider();
+  };
+  on(depthDistanceEl, 'input', onDepthSlider);
+  on(depthDistanceEl, 'change', onDepthSlider);
 }
 
 /**
@@ -1162,7 +2012,7 @@ function registerObject(obj, name) {
   obj.userData.baseMin = box.min.toArray();
   obj.userData.baseMax = box.max.toArray();
   obj.traverse((o) => {
-    if (o.isMesh) { o.castShadow = true; o.receiveShadow = true; }
+    if (o.isMesh && !o.userData.isSplat) { o.castShadow = true; o.receiveShadow = true; }
   });
   obj.position.set(orbit.target.x, -box.min.y, orbit.target.z); // sit on the ground at view centre
   const prevSelection = selection.slice();
@@ -1198,7 +2048,12 @@ function addPrimitive(type) {
 async function importFiles(fileList) {
   for (const file of fileList) {
     const ext = file.name.split('.').pop().toLowerCase();
-    if (!['glb', 'gltf'].includes(ext)) { toast(`Unsupported file: ${file.name} (use .glb or .gltf)`, 'warn'); continue; }
+    if (!['glb', 'gltf', 'ply', 'splat'].includes(ext)) { toast(`Unsupported file: ${file.name} (use .glb, .gltf, .ply or .splat)`, 'warn'); continue; }
+    if (ext === 'ply' || ext === 'splat') {
+      try { await importSplatFile(file, ext); }
+      catch (e) { console.error(e); toast(`Splat import failed for ${file.name}: ${e.message || e}`, 'error', 8000); }
+      continue;
+    }
     try {
       const glbDataURL = await blobToDataURL(file);
       const gltf = await loader.parseAsync(await file.arrayBuffer(), '');
@@ -1232,6 +2087,19 @@ async function importFiles(fileList) {
 }
 
 function cloneObjectDeep(src) {
+  if (isSplatObj(src)) {
+    const st = splatStore.get(src);
+    const copy = makeSplatGroup(st.data, src.userData);
+    copy.userData.baseMin = src.userData.baseMin.slice();
+    copy.userData.baseMax = src.userData.baseMax.slice();
+    copy.position.copy(src.position);
+    copy.rotation.copy(src.rotation);
+    copy.scale.copy(src.scale);
+    copy.visible = src.visible;
+    copy.userData.sid = newId();
+    copy.name = uniqueName(src.name);
+    return copy;
+  }
   const copy = src.clone(true);
   copy.traverse((o) => {
     if (o.isMesh) o.material = Array.isArray(o.material) ? o.material.map((m) => m.clone()) : o.material.clone();
@@ -1388,7 +2256,7 @@ function refreshOutliner() {
   if (!objectsRoot.children.length) {
     const li = document.createElement('li');
     li.className = 'placeholder';
-    li.textContent = 'Add a primitive or import a GLB';
+    li.textContent = 'Add a primitive or import a GLB / splat';
     ul.appendChild(li);
   }
   for (const obj of objectsRoot.children) {
@@ -1477,8 +2345,19 @@ function updateObjectPanel() {
   const has = !!selected;
   root.querySelector('#tab-object [data-empty]').hidden = has;
   for (const id of ['objName', 'matColor', 'matRough', 'matMetal']) $(id).disabled = !has;
+  const splat = has && isSplatObj(selected);
+  if ($('matControls')) $('matControls').hidden = splat;
+  if ($('splatControls')) $('splatControls').hidden = !splat;
   if (!has) { $('objName').value = ''; return; }
   setVal($('objName'), selected.name);
+  if (splat) {
+    const sz = +selected.userData.splatSize || 1, op = selected.userData.splatOpacity ?? 1;
+    $('splatSize').value = sz; $('splatSizeVal').textContent = sz.toFixed(2) + '×';
+    $('splatOpacity').value = op; $('splatOpacityVal').textContent = Math.round(op * 100) + '%';
+    const d = splatStore.get(selected)?.data;
+    $('splatInfo').textContent = d ? `${d.n.toLocaleString()} splats · ${d.kind}` : '—';
+    return;
+  }
   const m = firstMaterial(selected);
   if (m?.color) $('matColor').value = `#${m.color.getHexString()}`;
   if (typeof m?.roughness === 'number') { $('matRough').value = m.roughness; $('matRoughVal').textContent = m.roughness.toFixed(2); }
@@ -1524,6 +2403,29 @@ on($('matMetal'), 'input', () => {
   if (selected) forEachMaterial(selected, (m) => { if ('metalness' in m) m.metalness = v; });
 });
 for (const id of ['matColor', 'matRough', 'matMetal']) on($(id), 'change', commitMatEdit);
+
+/* Splat look (size / opacity): live on 'input', one undo step on 'change' */
+let splatBefore = null;
+function bindSplatSlider(id, key, label) {
+  on($(id), 'input', () => {
+    if (!selected || !isSplatObj(selected)) return;
+    if (!splatBefore) splatBefore = { obj: selected, size: selected.userData.splatSize, opacity: selected.userData.splatOpacity };
+    const v = parseFloat($(id).value);
+    selected.userData[key] = v;
+    $(id + 'Val').textContent = label(v);
+    applySplatLook(selected);
+  });
+  on($(id), 'change', () => {
+    if (!splatBefore) return;
+    const { obj, size, opacity } = splatBefore;
+    splatBefore = null;
+    const after = { size: obj.userData.splatSize, opacity: obj.userData.splatOpacity };
+    const set = (v) => { obj.userData.splatSize = v.size; obj.userData.splatOpacity = v.opacity; applySplatLook(obj); if (obj === selected) updateObjectPanel(); };
+    pushHistory({ label: `splat look ${obj.name}`, undo: () => set({ size, opacity }), redo: () => set(after) });
+  });
+}
+if ($('splatSize')) bindSplatSlider('splatSize', 'splatSize', (v) => v.toFixed(2) + '×');
+if ($('splatOpacity')) bindSplatSlider('splatOpacity', 'splatOpacity', (v) => Math.round(v * 100) + '%');
 
 /* ------------------------------------------------------------------ */
 /* Dimensions tab (mm)                                                 */
@@ -2241,7 +3143,7 @@ async function captureCanvas(options = {}) {
   const ctx = out.getContext('2d');
   ctx.drawImage(renderer.domElement, 0, 0);
   // Dimension overlays only on true shaded shots (not canny / not opencv source)
-  if (settings.dimsInShot && selected && !isCanny() && !forceShaded) {
+  if (settings.dimsInShot && selected && !isFreezeMode() && !forceShaded) {
     drawDimensions(ctx, selected, camera, w, h, w / fr.w);
   }
 
@@ -2531,11 +3433,12 @@ async function canvasToPngBlob(c) {
  * Shaded mode → plain shaded capture.
  */
 async function capturePngBlob() {
-  // Frozen Canny → exact same OpenCV image shown in the viewport
+  // Frozen Canny / Depth → exact same still shown in the viewport (export aspect crop)
   if (cannyFrozen && cannyFreezeBlob) {
     return cannyFreezeBlob;
   }
-  if (isCanny() && cannyFreezeEl && !cannyFreezeEl.hidden && cannyFreezeEl.width > 0) {
+  if (isFreezeMode() && cannyFreezeEl && !cannyFreezeEl.hidden && cannyFreezeEl.width > 0) {
+    // Prefer the crop blob; freeze el is letterboxed so avoid exporting black bars
     return canvasToPngBlob(cannyFreezeEl);
   }
   // Shaded (or not yet frozen): normal capture
@@ -2544,24 +3447,31 @@ async function capturePngBlob() {
 
 async function saveScreenshot() {
   try {
-    if (cannyGenerating) { toast('Wait for Canny to finish…', 'warn'); return; }
+    if (cannyGenerating) { toast('Wait for freeze to finish…', 'warn'); return; }
     const blob = await capturePngBlob();
     const s = sceneById(activeSceneId);
     downloadBlob(blob, s ? `${safeName()}_${cleanFile(s.name) || 'scene'}.png` : `${safeName()}.png`);
-    toast(cannyFrozen ? 'Screenshot saved (OpenCV Canny freeze)' : 'Screenshot saved as PNG', 'ok');
+    const label = isDepth() ? 'Depth freeze' : isCanny() ? 'Canny freeze' : null;
+    toast(label ? `Screenshot saved (${label})` : 'Screenshot saved as PNG', 'ok');
   } catch (e) { toast(`Screenshot failed: ${e.message}`, 'error'); }
 }
 
 /** Builds the scene GLB (metres) as an ArrayBuffer. */
 function buildGLB() {
+  // Gaussian splats can't be stored as glTF meshes -> hide them during export (they are saved separately in the project .zip)
+  const hidden = objectsRoot.children.filter((o) => isSplatObj(o) && o.visible);
+  hidden.forEach((o) => { o.visible = false; });
+  const restore = () => hidden.forEach((o) => { o.visible = true; });
   return new Promise((resolve, reject) => {
-    new GLTFExporter().parse(objectsRoot, resolve, reject, { binary: true, onlyVisible: true });
+    if (!objectsRoot.children.some((o) => o.visible)) { restore(); reject(new Error('Only splats visible — GLB skipped')); return; }
+    new GLTFExporter().parse(objectsRoot, (r) => { restore(); resolve(r); }, (e) => { restore(); reject(e); }, { binary: true, onlyVisible: true });
   });
 }
 
 async function exportGLB() {
-  if (!objectsRoot.children.some((o) => o.visible)) { toast('Nothing visible to export', 'warn'); return; }
+  if (!objectsRoot.children.some((o) => o.visible && !isSplatObj(o))) { toast('Nothing to export — splats are not included in GLB (use Save Project)', 'warn', 6000); return; }
   try {
+    if (objectsRoot.children.some((o) => o.visible && isSplatObj(o))) toast('Note: Gaussian splats are not included in the GLB', 'warn', 4000);
     downloadBlob(new Blob([await buildGLB()], { type: 'model/gltf-binary' }), `${safeName()}.glb`);
     toast(`Exported ${safeName()}.glb (metres, real scale)`, 'ok');
   } catch (err) {
@@ -2588,6 +3498,15 @@ function serializeObject(obj) {
   if (kind === 'glb') {
     base.glbDataURL = obj.userData.glbDataURL;
     base.importUnits = obj.userData.importUnits || 'm';
+  } else if (kind === 'splat') {
+    const d = splatStore.get(obj)?.data;
+    base.material = null;
+    base.splatFile = d ? `splat_${d.id}.${d.ext}` : null;
+    base.splatSourceName = d?.fileName || '';
+    base.importUnits = obj.userData.importUnits || 'm';
+    base.splatUp = obj.userData.splatUp || 'ydown';
+    base.splatSize = +obj.userData.splatSize || 1;
+    base.splatOpacity = obj.userData.splatOpacity ?? 1;
   } else {
     base.primType = obj.userData.primType || 'box';
   }
@@ -2613,15 +3532,22 @@ async function saveProject() {
   const name = safeName();
   try {
     const files = [{ name: `${name}.json`, data: new TextEncoder().encode(JSON.stringify(serializeScene())) }];
+    // original splat files go into the zip next to the json (duplicates share one file)
+    const splatFiles = new Map();
+    for (const o of objectsRoot.children) {
+      const d = isSplatObj(o) ? splatStore.get(o)?.data : null;
+      if (d && !splatFiles.has(d.id)) splatFiles.set(d.id, { name: `splat_${d.id}.${d.ext}`, data: d.bytes });
+    }
+    files.push(...splatFiles.values());
     let glbNote = '';
-    if (objectsRoot.children.some((o) => o.visible)) {
+    if (objectsRoot.children.some((o) => o.visible && !isSplatObj(o))) {
       try {
         files.push({ name: `${name}.glb`, data: new Uint8Array(await buildGLB()) });
       } catch (e) {
         console.error(e);
         glbNote = ' (GLB export failed — JSON only)';
       }
-    } else {
+    } else if (!splatFiles.size) {
       glbNote = ' (no visible objects — JSON only)';
     }
     downloadBlob(makeZip(files), `${name}.zip`);
@@ -2633,10 +3559,20 @@ async function saveProject() {
 }
 
 /** Rebuilds one scene object from its serialized form and adds it to objectsRoot (no history entry). */
-async function rebuildObject(od) {
+async function rebuildObject(od, entries = null, splatCache = new Map()) {
   if (od.kind === 'camera') return; // camera objects were removed from the editor
   let obj;
-  if (od.kind === 'glb' && od.glbDataURL) {
+  if (od.kind === 'splat') {
+    const bytes = od.splatFile && entries ? entries.get(od.splatFile) : null;
+    if (!bytes) { toast(`Splat "${od.name}" missing from project file — skipped`, 'warn', 6000); return; }
+    let data = splatCache.get(od.splatFile);
+    if (!data) {
+      const ext = od.splatFile.split('.').pop().toLowerCase();
+      data = buildSplatData(parseSplatFile(bytes, ext), { bytes, ext, fileName: od.splatSourceName || od.splatFile });
+      splatCache.set(od.splatFile, data);
+    }
+    obj = makeSplatGroup(data, od);
+  } else if (od.kind === 'glb' && od.glbDataURL) {
     const buf = await (await fetch(od.glbDataURL)).arrayBuffer();
     const gltf = await loader.parseAsync(buf, '');
     const content = gltf.scene || gltf.scenes[0];
@@ -2680,7 +3616,7 @@ async function rebuildObject(od) {
   if (box.isEmpty()) box.set(new THREE.Vector3(), new THREE.Vector3());
   obj.userData.baseMin = box.min.toArray();
   obj.userData.baseMax = box.max.toArray();
-  obj.traverse((o) => { if (o.isMesh) { o.castShadow = true; o.receiveShadow = true; } });
+  obj.traverse((o) => { if (o.isMesh && !o.userData.isSplat) { o.castShadow = true; o.receiveShadow = true; } });
   obj.position.fromArray(od.position || [0, 0, 0]);
   obj.rotation.set(...(od.rotation || [0, 0, 0]));
   obj.scale.fromArray(od.scale || [1, 1, 1]);
@@ -2693,9 +3629,10 @@ async function rebuildObject(od) {
 async function loadProject(file) {
   try {
     let text;
+    let entries = null;
     const isZip = /\.zip$/i.test(file.name) || file.type.includes('zip');
     if (isZip) {
-      const entries = await readZip(await file.arrayBuffer());
+      entries = await readZip(await file.arrayBuffer());
       const jsonName = [...entries.keys()].find((n) => /\.json$/i.test(n));
       if (!jsonName) throw new Error('No project .json inside the .zip');
       text = new TextDecoder().decode(entries.get(jsonName));
@@ -2716,7 +3653,11 @@ async function loadProject(file) {
     saveSettings();
     syncSettingsUI();
     applySettings();
-    for (const od of data.objects) await rebuildObject(od);
+    const splatCache = new Map();
+    for (const od of data.objects) {
+      try { await rebuildObject(od, entries, splatCache); }
+      catch (err) { console.error(err); toast(`Could not restore "${od.name}": ${err.message || err}`, 'warn', 6000); }
+    }
     refreshOutliner();
     setScenes(Array.isArray(data.scenes) ? data.scenes : [], null);
     const startScene = sceneById(data.activeScene);
@@ -2745,7 +3686,7 @@ function isValidUrl(s) {
 }
 
 function transferToWeavy() {
-  if (cannyGenerating) { toast('Wait for Canny to finish…', 'warn'); return; }
+  if (cannyGenerating) { toast('Wait for freeze to finish…', 'warn'); return; }
   const url = (settings.weavyUrl || '').trim();
   if (url && !isValidUrl(url)) {
     toast('The Weavy project link is not a valid URL — fix it in the Export tab', 'error', 6000);
@@ -2997,12 +3938,20 @@ return function dispose() {
   });
   cannyNormalMat.dispose();
   cannyEdgeMat.dispose();
+  depthVisMat.dispose();
   cannyQuad.geometry.dispose();
   if (cannyRT) {
     cannyRT.depthTexture?.dispose?.();
     cannyRT.dispose();
     cannyRT = null;
   }
+  if (depthRT) { depthRT.dispose(); depthRT = null; }
+  depthFreezeRaw = null;
+  setCannyInteractionLocked(false);
+  splatTextures.forEach((t) => t.dispose());
+  splatTextures.clear();
+  splatMeshes.clear();
+  scene.onBeforeRender = () => {};
   renderer.dispose();
   renderer.domElement.remove();
 };

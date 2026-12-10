@@ -33,7 +33,7 @@ export default function SceneComposer() {
           <button type="button" data-add="cylinder" title="Add cylinder (Ø1000 × 1000 mm)">Cylinder</button>
           <button type="button" data-add="cone" title="Add cone (Ø1000 × 1000 mm)">Cone</button>
           <button type="button" data-add="plane" title="Add plane (2000 × 2000 mm)">Plane</button>
-          <button type="button" id="btnImport" title="Import GLB / GLTF (or drop files on the viewport)">Import…</button>
+          <button type="button" id="btnImport" title="Import GLB / GLTF / Gaussian splat .ply / .splat (or drop files on the viewport)">Import…</button>
         </div>
 
         <div className="group" aria-label="Transform mode">
@@ -55,7 +55,15 @@ export default function SceneComposer() {
 
         <div className="group" aria-label="Display mode">
           <button type="button" data-display="shaded" className="active" title="Normal shaded materials">Shaded</button>
-          <button type="button" data-display="canny" title="Freeze current view as OpenCV Canny line art (static). Orbit/edit locked until you switch back to Shaded.">Canny</button>
+          <button type="button" data-display="canny" title="Freeze current view as line art (static). Orbit/edit locked until Shaded.">Canny</button>
+          <button type="button" data-display="depth" title="Freeze current view as a grayscale depth map (static). Adjust distance with the slider.">Depth</button>
+        </div>
+        <div className="group depth-slider-group" id="depthSliderGroup" hidden aria-label="Depth distance">
+          <label className="depth-slider-label" title="Near objects brighter; pull to change depth falloff">
+            Distance
+            <input id="depthDistance" type="range" min="0" max="100" step="1" defaultValue="50" />
+            <span id="depthDistanceVal">50</span>
+          </label>
         </div>
 
         <div className="group" aria-label="View">
@@ -92,7 +100,7 @@ export default function SceneComposer() {
           {/* Static OpenCV Canny freeze — shown only while Canny mode is active */}
           <canvas id="cannyFreeze" hidden aria-hidden="true"></canvas>
           <div id="cannyBusy" hidden aria-live="polite">Generating Canny…</div>
-          <div id="dropHint">Drop .glb / .gltf to import</div>
+          <div id="dropHint">Drop .glb / .gltf / .ply / .splat to import</div>
 
           {/* SKETCHUP-STYLE SCENES BAR */}
           <div id="scenesBar">
@@ -125,12 +133,23 @@ export default function SceneComposer() {
           <div className="tabpanel" id="tab-object" hidden>
             <p className="empty" data-empty>Select an object.</p>
             <label>Name <input id="objName" type="text" /></label>
+            <div id="matControls">
             <label>Color <input id="matColor" type="color" defaultValue="#c8c8c8" /></label>
             <label>Roughness <span className="val" id="matRoughVal">0.50</span>
               <input id="matRough" type="range" min="0" max="1" step="0.01" defaultValue="0.5" /></label>
             <label>Metalness <span className="val" id="matMetalVal">0.00</span>
               <input id="matMetal" type="range" min="0" max="1" step="0.01" defaultValue="0" /></label>
-            <p className="note">Material changes apply to every mesh inside the selected object.</p>
+          </div>
+          <div id="splatControls" hidden>
+            <h4>Gaussian splat</h4>
+            <p className="readout" id="splatInfo">—</p>
+            <label>Splat size <span className="val" id="splatSizeVal">1.00×</span>
+              <input id="splatSize" type="range" min="0.2" max="3" step="0.05" defaultValue="1" /></label>
+            <label>Opacity <span className="val" id="splatOpacityVal">100%</span>
+              <input id="splatOpacity" type="range" min="0.05" max="1" step="0.01" defaultValue="1" /></label>
+            <p className="note">Splats show in the viewport, screenshots, Canny and Transfer to Weavy, and are saved inside the project .zip. They are not included in Export GLB.</p>
+          </div>
+          <p className="note">Material changes apply to every mesh inside the selected object.</p>
           </div>
 
           {/* DIMENSIONS (mm) */}
@@ -168,6 +187,12 @@ export default function SceneComposer() {
                 <option value="cm">Centimetres</option>
                 <option value="mm">Millimetres</option>
                 <option value="in">Inches</option>
+              </select></label>
+            <label>Splat up-axis (.ply / .splat)
+              <select id="splatUp">
+                <option value="ydown">Y-down (3DGS / COLMAP / SuperSplat)</option>
+                <option value="yup">Y-up</option>
+                <option value="zup">Z-up</option>
               </select></label>
             <label>Grid spacing
               <select id="gridSpacing">
@@ -290,7 +315,7 @@ export default function SceneComposer() {
 
       <footer id="status">Click select · Ctrl+click multi · W/E/R move·rotate·scale · Shift+rotate = 5° snap · F focus · H hide · Ctrl+Z/Y undo/redo · Ctrl+S save · Del delete · Esc deselect</footer>
       <div id="toast" role="status" aria-live="polite"></div>
-      <input id="fileInput" type="file" accept=".glb,.gltf" multiple hidden />
+      <input id="fileInput" type="file" accept=".glb,.gltf,.ply,.splat" multiple hidden />
       <input id="projectFileInput" type="file" accept=".zip,.json,application/zip,application/json" hidden />
     </div>
   );
