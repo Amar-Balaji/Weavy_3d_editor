@@ -233,6 +233,16 @@ export default function SceneComposer() {
             <label className="inline"><input id="shadows" type="checkbox" /> Shadows</label>
             <label className="inline"><input id="showGrid" type="checkbox" /> Grid</label>
 
+            <h4>Performance</h4>
+            <label className="inline"><input id="splatLod" type="checkbox" /> Fast Gaussian-splat preview while moving</label>
+            <label>Detail when still
+              <select id="splatStill">
+                <option value="auto">Auto — as much as the GPU keeps up with</option>
+                <option value="fast">Fast — about 600k splats</option>
+                <option value="max">Maximum — up to 4M splats</option>
+              </select></label>
+            <p className="note">Moving the view draws a light point preview of the splats; about 0.15 s after you stop, full-quality gaussian splats are drawn instantly. Auto picks the largest still quality that keeps the viewport responsive, so a very large .ply no longer freezes the app. Screenshots, Canny and Transfer to Weavy always use the still quality.</p>
+
             <h4>Scenes (saved views)</h4>
             <p className="note">Like SketchUp: every scene tab above the viewport saves the view. A new or updated scene also remembers:</p>
             <label className="inline"><input id="sceneSaveVis" type="checkbox" /> Hidden / visible objects</label>

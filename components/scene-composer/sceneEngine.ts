@@ -245,6 +245,8 @@ const DEFAULTS = {
   weavyUrl: '', openWeavy: true, fileName: 'scene',
   bg: '#1d1f24', ambient: 0.6, sun: 2.2, sunAz: 35, shadows: true, grid: true,
   sceneSaveVis: true, sceneSaveEnv: false, sceneTransition: 1.2, scenePause: 1.5,
+  splatLod: true, // fast preview while the camera moves, full quality when still
+  splatStill: 'auto', // idle detail: 'auto' | 'fast' | 'max'
   displayMode: 'shaded', // 'shaded' | 'canny' — same mode is used for viewport + Screenshot + Transfer to Weavy
 };
 const settings = { ...DEFAULTS };
@@ -256,6 +258,8 @@ const BINDINGS = {
   weavyUrl: 'weavyUrl', openWeavy: 'openWeavy', fileName: 'fileName',
   bg: 'bgColor', ambient: 'ambientInt', sun: 'sunInt', sunAz: 'sunAz', shadows: 'shadows', grid: 'showGrid',
   sceneSaveVis: 'sceneSaveVis', sceneSaveEnv: 'sceneSaveEnv', sceneTransition: 'sceneTransition', scenePause: 'scenePause',
+  splatLod: 'splatLod',
+  splatStill: 'splatStill',
 };
 const NUMERIC_KEYS = new Set(['ambient', 'sun', 'sunAz', 'sceneTransition', 'scenePause', 'customW', 'customH']);
 
@@ -535,6 +539,24 @@ const splatStore = new WeakMap();
 const splatMeshes = new Set(); // live splat meshes (sorted every frame they are visible)
 const splatTextures = new Set();
 const SPLAT_UP_ROT = { ydown: [Math.PI, 0, 0], yup: [0, 0, 0], zup: [-Math.PI / 2, 0, 0] };
+
+/* LOD: while the view is moving, draw a small evenly-strided subset as flat
+   discs (cheap depth sort + cheap fragment). ~150 ms after the last movement
+   the same strided list is drawn at full gaussian quality, capped by a budget
+   that adapts to what this GPU can actually draw. */
+const SPLAT_PREVIEW_MAX = 400000; // splats drawn while moving (auto-tuned down if slow)
+const SPLAT_PREVIEW_MIN = 60000;
+const SPLAT_STILL_MAX = 4000000; // hard cap for the idle / full-quality draw
+const SPLAT_STILL_MIN = 300000;
+const SPLAT_IDLE_MS = 150; // still for this long -> full quality
+let splatRenderMode = 'full'; // 'preview' | 'full' — chosen per render pass
+let splatMoving = false; // camera / drag / playback in progress
+let splatBudget = SPLAT_PREVIEW_MAX; // preview instance budget (auto-tuned)
+let splatStillBudget = 600000; // idle instance budget (auto-tuned, capped)
+let splatGrowLeft = 4; // remaining quality increases for this session
+let splatFrameMs = 16.7; // smoothed frame time while moving
+let splatLastMotion = -1e9;
+let splatLastTune = 0;
 
 const sigmoid = (x) => 1 / (1 + Math.exp(-x));
 const clamp01 = (v) => (v < 0 ? 0 : v > 1 ? 1 : v);
@@ -822,6 +844,7 @@ precision highp float; precision highp int; precision highp sampler2D;
 uniform mat4 modelViewMatrix; uniform mat4 projectionMatrix;
 uniform sampler2D uCentre; uniform sampler2D uCovA; uniform sampler2D uCovB; uniform sampler2D uColour;
 uniform vec2 uViewport; uniform vec2 uFocal; uniform float uScale; uniform float uOpacity;
+uniform float uLod; uniform float uPreviewPx;
 in vec3 position; in float splatIndex;
 out vec4 vColour; out vec2 vUv;
 void main() {
@@ -833,6 +856,16 @@ void main() {
   vec4 clip = projectionMatrix * cam;
   float lim = 1.2 * clip.w;
   if (cam.z > -0.01 || clip.x < -lim || clip.x > lim || clip.y < -lim || clip.y > lim) { gl_Position = vec4(0.0, 0.0, 2.0, 1.0); return; }
+  vec4 col = texelFetch(uColour, tc, 0);
+  vColour = vec4(col.rgb, col.a * uOpacity);
+  vec2 ndc = clip.xy / clip.w;
+  if (uLod > 0.5) {
+    // Preview: constant-size disc, no covariance / Jacobian work at all
+    vec2 offPx = position.xy * (uPreviewPx * uScale);
+    gl_Position = vec4((ndc + offPx * 2.0 / uViewport) * clip.w, clip.z, clip.w);
+    vUv = position.xy;
+    return;
+  }
   vec4 a = texelFetch(uCovA, tc, 0);
   vec4 b = texelFetch(uCovB, tc, 0);
   mat3 Vrk = mat3(a.x, a.y, a.z, a.y, a.w, b.x, a.z, b.x, b.y) * (uScale * uScale);
@@ -850,21 +883,26 @@ void main() {
   vec2 dir = abs(c01) < 1e-8 ? (c00 >= c11 ? vec2(1.0, 0.0) : vec2(0.0, 1.0)) : normalize(vec2(c01, l1 - c00));
   vec2 major = min(3.0 * sqrt(l1), 2048.0) * dir;
   vec2 minor = min(3.0 * sqrt(l2), 2048.0) * vec2(dir.y, -dir.x);
-  vec2 ndc = clip.xy / clip.w;
   vec2 offPx = position.x * major + position.y * minor;
   gl_Position = vec4((ndc + offPx * 2.0 / uViewport) * clip.w, clip.z, clip.w);
   vUv = position.xy * 3.0;
-  vec4 col = texelFetch(uColour, tc, 0);
-  vColour = vec4(col.rgb, col.a * uOpacity);
 }`;
 const SPLAT_FS = /* glsl */ `
 precision highp float;
+uniform float uLod;
 in vec4 vColour; in vec2 vUv;
 out vec4 fragColour;
 void main() {
   float d = dot(vUv, vUv);
-  if (d > 9.0) discard;
-  float alpha = min(0.99, vColour.a * exp(-0.5 * d));
+  float alpha;
+  if (uLod > 0.5) {
+    // Preview: flat disc, no exp() per fragment
+    if (d > 1.0) discard;
+    alpha = min(0.99, vColour.a * (1.0 - 0.5 * d));
+  } else {
+    if (d > 9.0) discard;
+    alpha = min(0.99, vColour.a * exp(-0.5 * d));
+  }
   if (alpha < 1.0 / 255.0) discard;
   fragColour = vec4(vColour.rgb * alpha, alpha);
 }`;
@@ -876,15 +914,22 @@ const _ray = new THREE.Ray();
 const _pt = new THREE.Vector3();
 
 function createSplatMesh(data) {
+  // LOD index list: evenly strided so any budget below the full count still
+  // covers the whole scene. Capped at SPLAT_STILL_MAX, which is also the size
+  // of the instance buffer, the depth-sort scratch arrays and the draw calls.
+  const liteStride = Math.max(1, Math.ceil(data.n / SPLAT_STILL_MAX));
+  const liteN = Math.ceil(data.n / liteStride);
+  const lite = new Int32Array(liteN);
+  const order = new Float32Array(liteN);
+  for (let i = 0, j = 0; j < liteN; i += liteStride, j++) { lite[j] = i; order[j] = i; }
+
   const geo = new THREE.InstancedBufferGeometry();
   geo.setAttribute('position', new THREE.BufferAttribute(new Float32Array([-1, -1, 0, 1, -1, 0, 1, 1, 0, -1, 1, 0]), 3));
   geo.setIndex([0, 1, 2, 0, 2, 3]);
-  const order = new Float32Array(data.n);
-  for (let i = 0; i < data.n; i++) order[i] = i;
   const idxAttr = new THREE.InstancedBufferAttribute(order, 1);
   idxAttr.setUsage(THREE.DynamicDrawUsage);
   geo.setAttribute('splatIndex', idxAttr);
-  geo.instanceCount = data.n;
+  geo.instanceCount = liteN;
   geo.boundingBox = data.box.clone();
   geo.boundingSphere = data.box.getBoundingSphere(new THREE.Sphere());
   const mat = new THREE.RawShaderMaterial({
@@ -895,6 +940,7 @@ function createSplatMesh(data) {
       uCentre: { value: data.texCentre }, uCovA: { value: data.texCovA }, uCovB: { value: data.texCovB }, uColour: { value: data.texColour },
       uViewport: { value: new THREE.Vector2(1, 1) }, uFocal: { value: new THREE.Vector2(1, 1) },
       uScale: { value: 1 }, uOpacity: { value: 1 },
+      uLod: { value: 0 }, uPreviewPx: { value: 1.9 },
     },
     transparent: true,
     depthTest: true,
@@ -911,7 +957,11 @@ function createSplatMesh(data) {
   mesh.receiveShadow = false;
   mesh.renderOrder = 10;
   mesh.userData.isSplat = true;
-  mesh.__splat = { data, keys: new Float32Array(data.n), buckets: new Uint32Array(data.n), counts: new Uint32Array(65536), lastKey: '' };
+  mesh.__splat = {
+    data, lite, liteN,
+    keys: new Float32Array(liteN), buckets: new Uint32Array(liteN), counts: new Uint32Array(65536),
+    liteStep: 1, lastKey: '', lastMode: -1, lastCount: -1,
+  };
   // Viewport + focal in pixels (works for live view AND cropped/hi-res screenshots)
   mesh.onBeforeRender = (r, _s, cam) => {
     const rt = r.getRenderTarget();
@@ -948,40 +998,59 @@ function createSplatMesh(data) {
   return mesh;
 }
 
-/** Back-to-front counting sort, only when this splat's view matrix changed. */
-function sortSplatMesh(mesh, cam) {
+/** Back-to-front counting sort over the strided LOD list, only when this
+ *  splat's view matrix changed. preview = flat discs + small budget; otherwise
+ *  full gaussian quality + the adaptive still budget. Both stay O(count), so a
+ *  multi-million splat file never blocks for seconds. */
+function sortSplatMesh(mesh, cam, preview) {
   const st = mesh.__splat;
+  const u = mesh.material.uniforms;
   _mv.multiplyMatrices(cam.matrixWorldInverse, mesh.matrixWorld);
   const e = _mv.elements;
   const key = `${e[2].toFixed(4)},${e[6].toFixed(4)},${e[10].toFixed(4)},${e[14].toFixed(3)}`;
-  if (key === st.lastKey) return;
+  const geo = mesh.geometry;
+  const attr = geo.getAttribute('splatIndex');
+  const out = attr.array;
+  const { lite, liteN } = st;
+  const budget = preview ? splatBudget : splatStillBudget;
+  st.liteStep = Math.max(1, Math.ceil(liteN / Math.max(1, Math.min(budget, liteN))));
+  const count = Math.ceil(liteN / st.liteStep);
+  const mode = preview ? 1 : 0;
+  if (key === st.lastKey && mode === st.lastMode && count === st.lastCount) return;
   st.lastKey = key;
-  const { pos, n } = st.data;
-  const { keys, buckets, counts } = st;
+  st.lastMode = mode;
+  st.lastCount = count;
   const m2 = e[2], m6 = e[6], m10 = e[10], m14 = e[14];
+  const { keys, buckets, counts } = st;
+  const pos = st.data.pos;
+  const step = st.liteStep;
   let mn = Infinity, mx = -Infinity;
-  for (let i = 0; i < n; i++) {
-    const z = m2 * pos[i * 3] + m6 * pos[i * 3 + 1] + m10 * pos[i * 3 + 2] + m14;
+  for (let i = 0, k = 0; i < count; i++, k += step) {
+    const p = lite[k] * 3;
+    const z = m2 * pos[p] + m6 * pos[p + 1] + m10 * pos[p + 2] + m14;
     keys[i] = z;
     if (z < mn) mn = z;
     if (z > mx) mx = z;
   }
   const sc = 65535 / Math.max(1e-9, mx - mn);
   counts.fill(0);
-  for (let i = 0; i < n; i++) { const bk = ((keys[i] - mn) * sc) | 0; buckets[i] = bk; counts[bk]++; }
+  for (let i = 0; i < count; i++) { const bk = ((keys[i] - mn) * sc) | 0; buckets[i] = bk; counts[bk]++; }
   let sum = 0;
   for (let b = 0; b < 65536; b++) { const c = counts[b]; counts[b] = sum; sum += c; }
-  const attr = mesh.geometry.getAttribute('splatIndex');
-  const out = attr.array;
-  for (let i = 0; i < n; i++) out[counts[buckets[i]]++] = i; // most negative z (farthest) first
+  for (let i = 0, k = 0; i < count; i++, k += step) out[counts[buckets[i]]++] = lite[k]; // farthest first
+  geo.instanceCount = count;
+  u.uLod.value = mode;
+  // Only the head of the buffer is used -> upload just that
+  if (attr.clearUpdateRanges) { attr.clearUpdateRanges(); attr.addUpdateRange(0, count); }
   attr.needsUpdate = true;
 }
 // Runs before three uploads attributes for this render() call -> correct for viewport, screenshots, scenes
 scene.onBeforeRender = (_r, _s, cam) => {
+  const preview = splatRenderMode === 'preview';
   for (const m of splatMeshes) {
     let vis = true, top = m;
     for (let o = m; o; o = o.parent) { if (!o.visible) { vis = false; break; } top = o; }
-    if (vis && top === scene) sortSplatMesh(m, cam);
+    if (vis && top === scene) sortSplatMesh(m, cam, preview);
   }
 };
 
@@ -1579,7 +1648,11 @@ function captureDepthRaw() {
   renderer.setClearColor(0xffffff, 1); // empty = max far
   renderer.autoClear = true;
   renderer.clear(true, true, true);
+  // The depth pass draws every splat as geometry, so it needs the full set
+  const prevLod = splatRenderMode;
+  splatRenderMode = 'full';
   renderer.render(scene, camera);
+  splatRenderMode = prevLod;
 
   const pixels = new Uint8Array(w * h * 4);
   renderer.readRenderTargetPixels(rt, 0, 0, w, h, pixels);
@@ -1819,7 +1892,11 @@ function renderDisplay(cam, options = {}) {
   if (grid) grid.visible = cleanShot ? (!!settings.grid && !!settings.gridInShot) : (!!settings.grid && !cannyFrozen);
   ground.visible = !!settings.shadows && !cannyFrozen;
   renderer.autoClear = true;
+  // Stills (screenshots / Weavy transfer) are always full splat quality
+  const prevLod = splatRenderMode;
+  if (cleanShot) splatRenderMode = 'full';
   renderer.render(scene, cam);
+  splatRenderMode = prevLod;
 
   scene.background = prev.bg;
   scene.overrideMaterial = prev.override;
@@ -3883,11 +3960,80 @@ const ro = new ResizeObserver(onResize);
 ro.observe(viewport);
 cleanups.push(() => ro.disconnect());
 
+/* ------------------------------------------------------------------ */
+/* Splat LOD: cheap preview while the view moves, full quality when still */
+/* ------------------------------------------------------------------ */
+const _camPos = new THREE.Vector3();
+const _camQuat = new THREE.Quaternion();
+let _splatLastFrame = 0;
+/** True while the mouse / touch is down on the viewport (orbit, pan, gizmo). */
+let canvasPointerDown = false;
+on(renderer.domElement, 'pointerdown', () => { canvasPointerDown = true; });
+on(window, 'pointerup', () => { canvasPointerDown = false; });
+on(window, 'pointercancel', () => { canvasPointerDown = false; });
+on(window, 'blur', () => { canvasPointerDown = false; });
+
+function updateSplatLod(now) {
+  const dt = _splatLastFrame ? Math.min(500, now - _splatLastFrame) : 16.7;
+  _splatLastFrame = now;
+  if (!settings.splatLod) {
+    splatMoving = false;
+    splatRenderMode = 'full';
+    return;
+  }
+  // Per-frame camera delta (not accumulated): the damping tail after a mouse
+  // release decays below half a pixel quickly and must not hold the preview.
+  const dPos2 = camera.position.distanceToSquared(_camPos);
+  const dRot = 1 - Math.abs(_camQuat.dot(camera.quaternion)); // ~theta^2 / 2
+  _camPos.copy(camera.position);
+  _camQuat.copy(camera.quaternion);
+  const interacting = canvasPointerDown || (tc && tc.dragging) || playing || cannyGenerating;
+  if (interacting || dPos2 > 1e-5 || dRot > 3e-7) splatLastMotion = now;
+  const moving = interacting || (now - splatLastMotion) < SPLAT_IDLE_MS;
+  if (moving) {
+    // Auto-tune the preview budget so a heavy cloud still orbits smoothly
+    splatFrameMs += (dt - splatFrameMs) * 0.12;
+    if (now - splatLastTune > 700) {
+      splatLastTune = now;
+      if (splatFrameMs > 45 && splatBudget > SPLAT_PREVIEW_MIN) {
+        splatBudget = Math.max(SPLAT_PREVIEW_MIN, Math.round(splatBudget * 0.65));
+      } else if (splatFrameMs < 22 && splatBudget < SPLAT_PREVIEW_MAX) {
+        splatBudget = Math.min(SPLAT_PREVIEW_MAX, Math.round(splatBudget * 1.15));
+      }
+    }
+  } else {
+    tuneStillBudget(dt, now);
+  }
+  splatMoving = moving;
+  splatRenderMode = moving ? 'preview' : 'full';
+}
+
+/** Keeps the idle ("full quality") draw inside roughly one frame of this GPU,
+ *  so switching back from the preview is immediate instead of a long stall. */
+function tuneStillBudget(dt, now) {
+  const preset = settings.splatStill || 'auto';
+  if (preset !== 'auto') {
+    splatStillBudget = preset === 'fast' ? 600000 : SPLAT_STILL_MAX;
+    return;
+  }
+  if (now - splatLastTune < 500) return;
+  splatLastTune = now;
+  if (dt > 400) {
+    splatStillBudget = Math.max(SPLAT_STILL_MIN, Math.round(splatStillBudget * 0.4));
+  } else if (dt > 80) {
+    splatStillBudget = Math.max(SPLAT_STILL_MIN, Math.round(splatStillBudget * 0.6));
+  } else if (dt < 22 && splatGrowLeft > 0 && splatStillBudget < SPLAT_STILL_MAX) {
+    splatGrowLeft--;
+    splatStillBudget = Math.min(SPLAT_STILL_MAX, Math.round(splatStillBudget * 1.6));
+  }
+}
+
 function loop() {
   rafId = requestAnimationFrame(loop);
   // While Canny freeze is up the 3D view is covered — skip GL work to save GPU
   if (cannyFrozen) return;
   orbit.update();
+  updateSplatLod(performance.now());
   renderDisplay(camera);
 
   const vw = viewport.clientWidth, vh = viewport.clientHeight;
