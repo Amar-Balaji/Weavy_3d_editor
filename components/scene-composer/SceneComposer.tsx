@@ -88,6 +88,7 @@ export default function SceneComposer() {
           <div className="panel-head">
             <span>Objects <small id="objCount">0</small></span>
             <span className="mini">
+              <button type="button" id="btnLock" aria-pressed="false" title="Lock scene (L): stop canvas selection and camera movement">🔒 Lock</button>
               <button type="button" id="btnDup" title="Duplicate (Ctrl+D)">Dup</button>
               <button type="button" id="btnDel" title="Delete (Del)">Del</button>
             </span>
@@ -323,7 +324,7 @@ export default function SceneComposer() {
         </aside>
       </main>
 
-      <footer id="status">Click select · Ctrl+click multi · W/E/R move·rotate·scale · Shift+rotate = 5° snap · F focus · H hide · Ctrl+Z/Y undo/redo · Ctrl+S save · Del delete · Esc deselect</footer>
+      <footer id="status">Click select · Ctrl+click multi · W/E/R move·rotate·scale · Shift+rotate = 5° snap · F focus · H hide · L lock · Ctrl+Z/Y undo/redo · Ctrl+S save · Del delete · Esc deselect</footer>
       <div id="toast" role="status" aria-live="polite"></div>
       <input id="fileInput" type="file" accept=".glb,.gltf,.ply,.splat" multiple hidden />
       <input id="projectFileInput" type="file" accept=".zip,.json,application/zip,application/json" hidden />

@@ -423,7 +423,7 @@ tcHelper.visible = false; // gizmo only appears when something is selected
 
 let dragStart = null;
 tc.addEventListener('dragging-changed', (e) => {
-  orbit.enabled = !e.value;
+  orbit.enabled = !e.value && !sceneLocked;
   if (e.value) {
     if (selection.length > 1) {
       selectionPivot.updateMatrixWorld(true);
@@ -1122,6 +1122,8 @@ let cannyFrozen = false;
 let cannyGenerating = false;
 let cannyFreezeBlob = null;
 let orbitWasEnabled = true;
+/** Scene lock (Objects tab → 🔒 Lock): no canvas selection, no camera movement. */
+let sceneLocked = false;
 let cvReady = null;
 /** While Shift is held during rotate mode → snap every 5°. */
 let shiftRotSnapActive = false;
@@ -1364,6 +1366,49 @@ function syncDisplayModeUI() {
   }
 }
 
+/**
+ * Scene lock (Objects tab → 🔒 Lock).
+ * Stops the canvas being edited by accident: no click-select / deselect, no orbit,
+ * pan or zoom, no gizmo drag. Everything that does not move the view still works
+ * (save, screenshot, export, outliner visibility, Canny).
+ */
+function setSceneLock(lock) {
+  const next = !!lock;
+  if (next === sceneLocked) return;
+  sceneLocked = next;
+
+  orbit.enabled = !sceneLocked && !(cannyFrozen || cannyGenerating);
+  tc.enabled = !sceneLocked;
+  if (sceneLocked) {
+    // Drop the gizmo so a stray drag cannot move anything
+    tc.detach();
+    tcHelper.visible = false;
+    selectionPivot.visible = false;
+  } else {
+    syncSelectionGizmo();
+  }
+
+  viewport.classList.toggle('scene-locked', sceneLocked);
+  root.classList.toggle('scene-locked', sceneLocked);
+  const btn = $('btnLock');
+  if (btn) {
+    btn.classList.toggle('active', sceneLocked);
+    btn.setAttribute('aria-pressed', String(sceneLocked));
+    btn.textContent = sceneLocked ? '🔒 Locked' : '🔒 Lock';
+    btn.title = sceneLocked
+      ? 'Scene locked — canvas selection and camera movement are off. Click to unlock (L).'
+      : 'Lock scene (L): stop canvas selection and camera movement';
+  }
+  refreshOutliner();
+  toast(
+    sceneLocked
+      ? 'Scene locked — no canvas selection, no camera movement, no gizmo.'
+      : 'Scene unlocked — selection and camera are back.',
+    'ok',
+    3000
+  );
+}
+
 /** Block orbit / gizmo / picking while Canny/Depth freeze is up. */
 function setCannyInteractionLocked(lock) {
   if (lock) {
@@ -1377,13 +1422,13 @@ function setCannyInteractionLocked(lock) {
       cannyFreezeEl.setAttribute('aria-hidden', 'false');
     }
   } else {
-    // Always fully unlock — never leave orbit stuck off
+    // Always fully unlock — never leave orbit stuck off (unless the scene itself is locked)
     cannyFrozen = false;
     cannyGenerating = false;
     cannyFreezeBlob = null;
     depthFreezeRaw = null;
-    orbit.enabled = true;
-    tc.enabled = true;
+    orbit.enabled = !sceneLocked;
+    tc.enabled = !sceneLocked;
     viewport.classList.remove('canny-frozen');
     if (cannyFreezeEl) {
       cannyFreezeEl.hidden = true;
@@ -2029,6 +2074,7 @@ function syncSelectionGizmo() {
   tc.detach();
   tcHelper.visible = false;
   selectionPivot.visible = false;
+  if (sceneLocked) return; // locked scene shows no gizmo, so nothing can be dragged
 
   const visible = selection.filter((o) => o && o.parent && o.visible);
   if (!visible.length) return;
@@ -2292,6 +2338,7 @@ function renameObject(obj, newName) {
 /** Replace the whole selection (single click / Esc / after add). */
 function setSelection(objs) {
   if (cannyFrozen || cannyGenerating) return; // selection locked during Canny freeze
+  if (sceneLocked) return; // selection locked while the scene is locked
   const next = [];
   const seen = new Set();
   for (const o of objs || []) {
@@ -2988,6 +3035,7 @@ function applySceneEnv(s, duration) {
 }
 
 function goToScene(id, durationMs = (+settings.sceneTransition || 0) * 1000) {
+  if (sceneLocked) return Promise.resolve(); // the lock also freezes the camera
   const s = sceneById(id);
   if (!s) return Promise.resolve();
   setActiveScene(id);
@@ -3020,6 +3068,7 @@ function setPlayingUI() {
 }
 async function playScenes() {
   if (playing) { stopPlaying(); return; }
+  if (sceneLocked) { toast('Scene is locked — unlock it to play scenes.', 'warn'); return; }
   if (scenes.length < 2) { toast('Add at least 2 scenes to play', 'warn'); return; }
   playing = true;
   const token = ++playToken;
@@ -3827,17 +3876,18 @@ on($('btnSpace'), 'click', () => {
   $('btnSpace').textContent = tc.space === 'world' ? 'World' : 'Local';
 });
 root.querySelectorAll('[data-view]').forEach((b) => on(b, 'click', () => {
-  if (cannyFrozen || cannyGenerating) return;
+  if (cannyFrozen || cannyGenerating || sceneLocked) return;
   stopPlaying();
   setView(b.dataset.view);
 }));
 on($('btnFocus'), 'click', () => {
-  if (cannyFrozen || cannyGenerating) return;
+  if (cannyFrozen || cannyGenerating || sceneLocked) return;
   stopPlaying();
   focusSelected();
 });
-on($('btnDup'), 'click', () => { if (!cannyFrozen && !cannyGenerating) duplicateSelected(); });
-on($('btnDel'), 'click', () => { if (!cannyFrozen && !cannyGenerating) deleteSelected(); });
+on($('btnDup'), 'click', () => { if (!cannyFrozen && !cannyGenerating && !sceneLocked) duplicateSelected(); });
+on($('btnDel'), 'click', () => { if (!cannyFrozen && !cannyGenerating && !sceneLocked) deleteSelected(); });
+on($('btnLock'), 'click', () => setSceneLock(!sceneLocked));
 on($('btnUndo'), 'click', undo);
 on($('btnRedo'), 'click', redo);
 on($('btnShot'), 'click', saveScreenshot);
@@ -3868,7 +3918,7 @@ on(renderer.domElement, 'pointerdown', (e) => {
 });
 on(renderer.domElement, 'pointerup', (e) => {
   if (!downAt || e.button !== 0) return;
-  if (cannyFrozen || cannyGenerating) { downAt = null; return; }
+  if (cannyFrozen || cannyGenerating || sceneLocked) { downAt = null; return; }
   const moved = Math.hypot(e.clientX - downAt.x, e.clientY - downAt.y);
   const additive = !!(downAt.ctrl || downAt.meta || e.ctrlKey || e.metaKey);
   downAt = null;
@@ -3921,10 +3971,17 @@ on(window, 'keydown', (e) => {
     if (mod && k === 's') { e.preventDefault(); saveProject(); return; }
     return;
   }
-  if (mod && k === 'd') { e.preventDefault(); duplicateSelected(); return; }
+  // While the scene is locked: L / Esc unlock and Ctrl+S still saves — nothing else edits.
   if (mod && k === 's') { e.preventDefault(); saveProject(); return; }
+  if (!mod && !e.altKey && k === 'l') { e.preventDefault(); setSceneLock(!sceneLocked); return; }
+  // Undo / redo stay available even when locked — they are reversible.
   if (mod && !e.shiftKey && k === 'z') { e.preventDefault(); undo(); return; }
   if (mod && ((e.shiftKey && k === 'z') || k === 'y')) { e.preventDefault(); redo(); return; }
+  if (sceneLocked) {
+    if (k === 'escape') { e.preventDefault(); setSceneLock(false); return; }
+    return;
+  }
+  if (mod && k === 'd') { e.preventDefault(); duplicateSelected(); return; }
   if (mod || e.altKey) return;
   if (k === 'pageup') { e.preventDefault(); stopPlaying(); stepScene(-1); return; }
   if (k === 'pagedown') { e.preventDefault(); stopPlaying(); stepScene(1); return; }

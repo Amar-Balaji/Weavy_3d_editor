@@ -107,6 +107,18 @@
 }
 .sc-root #cannyBusy[hidden] { display: none !important; }
 .sc-root #viewport.canny-frozen #overlay { visibility: hidden; }
+/* Scene lock (Objects tab → 🔒 Lock): no canvas selection, no camera movement */
+.sc-root.scene-locked #viewport { cursor: not-allowed; }
+.sc-root.scene-locked #viewport::after {
+  content: '🔒 Scene locked';
+  position: absolute; top: 12px; left: 12px; z-index: 3;
+  padding: 4px 9px; border-radius: 999px;
+  background: rgba(0,0,0,.62); border: 1px solid var(--accent);
+  color: var(--accent); font-size: 11px; font-weight: 600; letter-spacing: .02em;
+  pointer-events: none;
+}
+.sc-root.scene-locked #outliner li { opacity: .55; }
+.sc-root.scene-locked #outliner li.selected { opacity: 1; }
 .sc-root .depth-slider-group {
   align-items: center;
   gap: 8px;
