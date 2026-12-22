@@ -553,7 +553,9 @@ let splatRenderMode = 'full'; // 'preview' | 'full' — chosen per render pass
 let splatMoving = false; // camera / drag / playback in progress
 let splatBudget = SPLAT_PREVIEW_MAX; // preview instance budget (auto-tuned)
 let splatStillBudget = 600000; // idle instance budget (auto-tuned, capped)
-let splatGrowLeft = 4; // remaining quality increases for this session
+let splatGrowLeft = 4; // fast quality increases at session start
+const SPLAT_REGROW_MS = 1200; // after that, quality may still climb one step per this
+let splatLastGrow = 0; // last time the idle budget grew
 let splatFrameMs = 16.7; // smoothed frame time while moving
 let splatLastMotion = -1e9;
 let splatLastTune = 0;
@@ -3974,8 +3976,13 @@ on(window, 'pointercancel', () => { canvasPointerDown = false; });
 on(window, 'blur', () => { canvasPointerDown = false; });
 
 function updateSplatLod(now) {
-  const dt = _splatLastFrame ? Math.min(500, now - _splatLastFrame) : 16.7;
+  const raw = _splatLastFrame ? now - _splatLastFrame : 16.7;
   _splatLastFrame = now;
+  // A gap this large means the main thread was blocked by our own work (zip / GLB
+  // build, PNG encode, big import, tab switch) — not that a frame was slow. Feeding
+  // it to the adaptive budget made one Save Project drop the splat to a strided
+  // subset, which reads as "the .ply came back noisy / damaged". Ignore it.
+  const dt = raw > 250 ? 16.7 : raw;
   if (!settings.splatLod) {
     splatMoving = false;
     splatRenderMode = 'full';
@@ -4018,13 +4025,17 @@ function tuneStillBudget(dt, now) {
   }
   if (now - splatLastTune < 500) return;
   splatLastTune = now;
-  if (dt > 400) {
-    splatStillBudget = Math.max(SPLAT_STILL_MIN, Math.round(splatStillBudget * 0.4));
-  } else if (dt > 80) {
+  if (dt > 80) {
     splatStillBudget = Math.max(SPLAT_STILL_MIN, Math.round(splatStillBudget * 0.6));
-  } else if (dt < 22 && splatGrowLeft > 0 && splatStillBudget < SPLAT_STILL_MAX) {
-    splatGrowLeft--;
-    splatStillBudget = Math.min(SPLAT_STILL_MAX, Math.round(splatStillBudget * 1.6));
+  } else if (dt < 22 && splatStillBudget < SPLAT_STILL_MAX) {
+    // Fast ramp at session start, then a slow one-step-per-SPLAT_REGROW_MS climb, so
+    // a single hitch can never leave the cloud permanently at low quality.
+    const fast = splatGrowLeft > 0;
+    if (fast || now - splatLastGrow > SPLAT_REGROW_MS) {
+      if (fast) splatGrowLeft--;
+      splatLastGrow = now;
+      splatStillBudget = Math.min(SPLAT_STILL_MAX, Math.round(splatStillBudget * 1.6));
+    }
   }
 }
 
