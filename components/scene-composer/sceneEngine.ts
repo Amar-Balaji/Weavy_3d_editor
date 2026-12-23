@@ -84,6 +84,28 @@ function cancelTween(key) {
 }
 
 /* ------------------------------------------------------------------ */
+/* Render on demand                                                    */
+/* ------------------------------------------------------------------ */
+/**
+ * The render loop only draws when something actually changed. A heavy Gaussian
+ * splat drawn 60×/s keeps the GPU pegged forever — even when nothing moves — and
+ * that is what makes every click, slider and drag feel slow. Any interaction
+ * wakes the loop; when it goes quiet the GPU is free again.
+ */
+let wakeUntil = 0;
+function wake(ms = 400) {
+  const t = performance.now() + ms;
+  if (t > wakeUntil) wakeUntil = t;
+}
+// Every kind of user interaction keeps the loop alive for a moment (capture phase,
+// so it also covers the canvas, the gizmo and anything inside the panels).
+on(root, 'pointerdown', () => wake(700), true);
+on(window, 'keydown', () => wake(700), true);
+on(root, 'input', () => wake(300));
+on(root, 'change', () => wake(300));
+on(window, 'resize', () => wake(700));
+
+/* ------------------------------------------------------------------ */
 /* Tiny ZIP writer / reader (no dependencies)                          */
 /* ------------------------------------------------------------------ */
 const CRC_TABLE = (() => {
@@ -392,7 +414,7 @@ function updateSelectionHelpers() {
       disposeHelper(obj);
       continue;
     }
-    const show = obj.visible;
+    const show = isVisibleInScene(obj);
     h.visible = show;
     if (show) {
       h.setFromObject(obj);
@@ -400,7 +422,7 @@ function updateSelectionHelpers() {
     }
   }
   for (const obj of selection) {
-    if (obj.visible) {
+    if (isVisibleInScene(obj)) {
       const h = ensureHelper(obj);
       h.visible = true;
       h.setFromObject(obj);
@@ -421,16 +443,25 @@ tc.setSize(0.9);
 scene.add(tcHelper);
 tcHelper.visible = false; // gizmo only appears when something is selected
 
+/** Objects the gizmo may act on: visible, still in the scene, and not locked. */
+function transformTargets() {
+  return selection.filter((o) => o && o.parent && isVisibleInScene(o) && !isLocked(o));
+}
+
+/** What the gizmo is currently driving (single object, or every target of a multi-select). */
+let gizmoTargets = [];
+
 let dragStart = null;
 tc.addEventListener('dragging-changed', (e) => {
-  orbit.enabled = !e.value && !sceneLocked;
+  orbit.enabled = !e.value;
   if (e.value) {
-    if (selection.length > 1) {
+    const targets = transformTargets();
+    if (targets.length > 1) {
       selectionPivot.updateMatrixWorld(true);
       dragStart = {
         mode: 'multi',
         pivotMatrix: selectionPivot.matrixWorld.clone(),
-        items: selection.map((obj) => ({
+        items: targets.map((obj) => ({
           obj,
           pos: obj.position.clone(),
           rot: obj.rotation.clone(),
@@ -438,13 +469,14 @@ tc.addEventListener('dragging-changed', (e) => {
           matrix: obj.matrixWorld.clone(),
         })),
       };
-    } else if (selected) {
+    } else if (targets.length === 1) {
+      const obj = targets[0];
       dragStart = {
         mode: 'single',
-        obj: selected,
-        pos: selected.position.clone(),
-        rot: selected.rotation.clone(),
-        scale: selected.scale.clone(),
+        obj,
+        pos: obj.position.clone(),
+        rot: obj.rotation.clone(),
+        scale: obj.scale.clone(),
       };
     } else {
       dragStart = null;
@@ -553,6 +585,10 @@ let splatRenderMode = 'full'; // 'preview' | 'full' — chosen per render pass
 let splatMoving = false; // camera / drag / playback in progress
 let splatBudget = SPLAT_PREVIEW_MAX; // preview instance budget (auto-tuned)
 let splatStillBudget = 600000; // idle instance budget (auto-tuned, capped)
+/** Highest idle budget this GPU has kept up with — restore it instantly after a drag. */
+let splatStillMax = SPLAT_STILL_MAX;
+/** Instance budget used while an object is dragged (0 = same as still = full quality). */
+let splatDragBudget = 0;
 let splatGrowLeft = 4; // fast quality increases at session start
 const SPLAT_REGROW_MS = 1200; // after that, quality may still climb one step per this
 let splatLastGrow = 0; // last time the idle budget grew
@@ -962,7 +998,7 @@ function createSplatMesh(data) {
   mesh.__splat = {
     data, lite, liteN,
     keys: new Float32Array(liteN), buckets: new Uint32Array(liteN), counts: new Uint32Array(65536),
-    liteStep: 1, lastKey: '', lastMode: -1, lastCount: -1,
+    liteStep: 1, lastKey: '', lastMode: -1, lastCount: -1, holdTick: 0,
   };
   // Viewport + focal in pixels (works for live view AND cropped/hi-res screenshots)
   mesh.onBeforeRender = (r, _s, cam) => {
@@ -1003,8 +1039,11 @@ function createSplatMesh(data) {
 /** Back-to-front counting sort over the strided LOD list, only when this
  *  splat's view matrix changed. preview = flat discs + small budget; otherwise
  *  full gaussian quality + the adaptive still budget. Both stay O(count), so a
- *  multi-million splat file never blocks for seconds. */
-function sortSplatMesh(mesh, cam, preview) {
+ *  multi-million splat file never blocks for seconds.
+ *  `hold` = the user is dragging the object itself (camera still): keep the last
+ *  order instead of re-sorting every frame — 'exact' for a translation, where the
+ *  depth order is provably unchanged, 'throttle' for rotate / scale. */
+function sortSplatMesh(mesh, cam, preview, hold = null) {
   const st = mesh.__splat;
   const u = mesh.material.uniforms;
   _mv.multiplyMatrices(cam.matrixWorldInverse, mesh.matrixWorld);
@@ -1014,10 +1053,16 @@ function sortSplatMesh(mesh, cam, preview) {
   const attr = geo.getAttribute('splatIndex');
   const out = attr.array;
   const { lite, liteN } = st;
-  const budget = preview ? splatBudget : splatStillBudget;
+  const budget = preview
+    ? splatBudget
+    : (tc.dragging && splatDragBudget ? Math.min(splatStillBudget, splatDragBudget) : splatStillBudget);
   st.liteStep = Math.max(1, Math.ceil(liteN / Math.max(1, Math.min(budget, liteN))));
   const count = Math.ceil(liteN / st.liteStep);
   const mode = preview ? 1 : 0;
+  if (hold && st.lastMode === 0 && st.lastCount === count) {
+    st.holdTick = (st.holdTick + 1) | 0;
+    if (hold === 'exact' || (st.holdTick & 1)) return; // reuse the buffer already on the GPU
+  }
   if (key === st.lastKey && mode === st.lastMode && count === st.lastCount) return;
   st.lastKey = key;
   st.lastMode = mode;
@@ -1049,10 +1094,16 @@ function sortSplatMesh(mesh, cam, preview) {
 // Runs before three uploads attributes for this render() call -> correct for viewport, screenshots, scenes
 scene.onBeforeRender = (_r, _s, cam) => {
   const preview = splatRenderMode === 'preview';
+  // Dragging an object leaves the camera still. Re-sorting millions of splats every
+  // frame is what made the drag slow, and the strided preview is what made it look
+  // damaged — so hold the last sort while the gizmo is being used.
+  const hold = !preview && tc.dragging && !splatCameraMoving
+    ? (tc.mode === 'translate' ? 'exact' : 'throttle')
+    : null;
   for (const m of splatMeshes) {
     let vis = true, top = m;
     for (let o = m; o; o = o.parent) { if (!o.visible) { vis = false; break; } top = o; }
-    if (vis && top === scene) sortSplatMesh(m, cam, preview);
+    if (vis && top === scene) sortSplatMesh(m, cam, preview, hold);
   }
 };
 
@@ -1122,8 +1173,6 @@ let cannyFrozen = false;
 let cannyGenerating = false;
 let cannyFreezeBlob = null;
 let orbitWasEnabled = true;
-/** Scene lock (Objects tab → 🔒 Lock): no canvas selection, no camera movement. */
-let sceneLocked = false;
 let cvReady = null;
 /** While Shift is held during rotate mode → snap every 5°. */
 let shiftRotSnapActive = false;
@@ -1152,6 +1201,7 @@ function applySettings() {
     tc.setRotationSnap(+settings.rotSnap > 0 ? THREE.MathUtils.degToRad(+settings.rotSnap) : null);
   }
   if (typeof syncDisplayModeUI === 'function') syncDisplayModeUI();
+  wake(300); // lights / grid / shadows changed
 }
 
 /* ------------------------------------------------------------------ */
@@ -1366,49 +1416,6 @@ function syncDisplayModeUI() {
   }
 }
 
-/**
- * Scene lock (Objects tab → 🔒 Lock).
- * Stops the canvas being edited by accident: no click-select / deselect, no orbit,
- * pan or zoom, no gizmo drag. Everything that does not move the view still works
- * (save, screenshot, export, outliner visibility, Canny).
- */
-function setSceneLock(lock) {
-  const next = !!lock;
-  if (next === sceneLocked) return;
-  sceneLocked = next;
-
-  orbit.enabled = !sceneLocked && !(cannyFrozen || cannyGenerating);
-  tc.enabled = !sceneLocked;
-  if (sceneLocked) {
-    // Drop the gizmo so a stray drag cannot move anything
-    tc.detach();
-    tcHelper.visible = false;
-    selectionPivot.visible = false;
-  } else {
-    syncSelectionGizmo();
-  }
-
-  viewport.classList.toggle('scene-locked', sceneLocked);
-  root.classList.toggle('scene-locked', sceneLocked);
-  const btn = $('btnLock');
-  if (btn) {
-    btn.classList.toggle('active', sceneLocked);
-    btn.setAttribute('aria-pressed', String(sceneLocked));
-    btn.textContent = sceneLocked ? '🔒 Locked' : '🔒 Lock';
-    btn.title = sceneLocked
-      ? 'Scene locked — canvas selection and camera movement are off. Click to unlock (L).'
-      : 'Lock scene (L): stop canvas selection and camera movement';
-  }
-  refreshOutliner();
-  toast(
-    sceneLocked
-      ? 'Scene locked — no canvas selection, no camera movement, no gizmo.'
-      : 'Scene unlocked — selection and camera are back.',
-    'ok',
-    3000
-  );
-}
-
 /** Block orbit / gizmo / picking while Canny/Depth freeze is up. */
 function setCannyInteractionLocked(lock) {
   if (lock) {
@@ -1422,13 +1429,13 @@ function setCannyInteractionLocked(lock) {
       cannyFreezeEl.setAttribute('aria-hidden', 'false');
     }
   } else {
-    // Always fully unlock — never leave orbit stuck off (unless the scene itself is locked)
+    // Always fully unlock — never leave orbit stuck off
     cannyFrozen = false;
     cannyGenerating = false;
     cannyFreezeBlob = null;
     depthFreezeRaw = null;
-    orbit.enabled = !sceneLocked;
-    tc.enabled = !sceneLocked;
+    orbit.enabled = true;
+    tc.enabled = true;
     viewport.classList.remove('canny-frozen');
     if (cannyFreezeEl) {
       cannyFreezeEl.hidden = true;
@@ -2074,20 +2081,21 @@ function syncSelectionGizmo() {
   tc.detach();
   tcHelper.visible = false;
   selectionPivot.visible = false;
-  if (sceneLocked) return; // locked scene shows no gizmo, so nothing can be dragged
 
-  const visible = selection.filter((o) => o && o.parent && o.visible);
-  if (!visible.length) return;
+  // Locked objects never get a gizmo, so a stray drag can never move them.
+  const targets = transformTargets();
+  gizmoTargets = targets;
+  if (!targets.length) return;
 
-  if (visible.length === 1) {
-    tc.attach(visible[0]);
+  if (targets.length === 1) {
+    tc.attach(targets[0]);
     tcHelper.visible = true;
     return;
   }
 
   // Multi: gizmo on an empty pivot at the combined bounding-box center
   const box = new THREE.Box3();
-  for (const o of visible) box.union(new THREE.Box3().setFromObject(o));
+  for (const o of targets) box.union(new THREE.Box3().setFromObject(o));
   if (box.isEmpty()) return;
   const c = box.getCenter(new THREE.Vector3());
   selectionPivot.position.copy(c);
@@ -2111,13 +2119,311 @@ function refreshAfter(obj) {
   refreshOutliner();
 }
 
+/* ------------------------------------------------------------------ */
+/* Hierarchy helpers (groups) + per-object lock                        */
+/* ------------------------------------------------------------------ */
+const isGroup = (o) => !!o && o.userData?.kind === 'group';
+
+/** Every editor node (groups and objects), depth first — GLB internals are skipped. */
+function allNodes(out = [], node = objectsRoot) {
+  for (const c of node.children) {
+    if (!c.userData?.sid) continue; // only registered editor nodes, not glTF internals
+    out.push(c);
+    if (isGroup(c)) allNodes(out, c);
+  }
+  return out;
+}
+const allObjects = () => allNodes().filter((o) => !isGroup(o));
+
+/** True when `a` is somewhere above `o` in the hierarchy. */
+function isAncestor(a, o) {
+  for (let p = o?.parent; p; p = p.parent) if (p === a) return true;
+  return false;
+}
+
+/** A node is locked when it — or any group above it — is locked. */
+function isLocked(o) {
+  for (let p = o; p && p !== objectsRoot; p = p.parent) if (p.userData?.locked) return true;
+  return false;
+}
+
+/** The outermost node (direct child of objectsRoot) that contains `o`. */
+function topLevelNode(o) {
+  let top = null;
+  for (let p = o; p && p !== objectsRoot; p = p.parent) if (p.userData?.sid) top = p;
+  return top;
+}
+
+/** The innermost registered node that contains `o` (the individual object). */
+function innerNode(o) {
+  for (let p = o; p && p !== objectsRoot; p = p.parent) if (p.userData?.sid) return p;
+  return null;
+}
+
+/** Visible in the render, i.e. not hidden by itself or by a parent group. */
+function isVisibleInScene(o) {
+  for (let p = o; p; p = p.parent) if (!p.visible) return false;
+  return true;
+}
+
+function moveToIndexIn(parent, obj, index) {
+  const arr = parent.children;
+  const cur = arr.indexOf(obj);
+  if (cur < 0) return;
+  arr.splice(cur, 1);
+  arr.splice(Math.max(0, Math.min(index, arr.length)), 0, obj);
+}
+
+/** Re-parent + restore transform + order (used by undo/redo of grouping). */
+function restoreNodes(entries) {
+  for (const e of entries) {
+    if (e.obj.parent !== e.parent) {
+      e.obj.parent?.remove(e.obj);
+      e.parent.add(e.obj);
+    }
+    e.obj.position.copy(e.pos);
+    e.obj.rotation.copy(e.rot);
+    e.obj.scale.copy(e.scale);
+    moveToIndexIn(e.parent, e.obj, e.index);
+    e.obj.updateMatrixWorld(true);
+  }
+}
+
+function nodeEntry(obj) {
+  return {
+    obj,
+    parent: obj.parent,
+    index: obj.parent.children.indexOf(obj),
+    pos: obj.position.clone(),
+    rot: obj.rotation.clone(),
+    scale: obj.scale.clone(),
+  };
+}
+
 function uniqueName(base) {
-  const names = new Set(objectsRoot.children.map((o) => o.name));
+  const names = new Set();
+  objectsRoot.traverse((o) => {
+    if (o !== objectsRoot && o.userData?.sid) names.add(o.name);
+  });
   if (!names.has(base)) return base;
   let i = 1;
   while (names.has(`${base}.${String(i).padStart(3, '0')}`)) i++;
   return `${base}.${String(i).padStart(3, '0')}`;
 }
+
+/* ---------------------------- lock -------------------------------- */
+function setLocked(obj, v) {
+  if (!obj || !obj.userData) return;
+  obj.userData.locked = !!v;
+  if (isSelected(obj)) {
+    syncSelectionGizmo();
+    updateSelectionHelpers();
+    updateDimsFields();
+    updateObjectPanel();
+  }
+  refreshOutliner();
+}
+
+function toggleLock(obj) {
+  if (!obj) return;
+  const before = !!obj.userData.locked;
+  setLocked(obj, !before);
+  pushHistory({
+    label: `${before ? 'unlock' : 'lock'} ${obj.name}`,
+    undo: () => setLocked(obj, before),
+    redo: () => setLocked(obj, !before),
+  });
+}
+
+/** Lock / unlock every selected object in one undo step (L). */
+function toggleLockSelection() {
+  const targets = selection.filter((o) => o && o.parent);
+  if (!targets.length) { toast('Select an object or group to lock', 'warn'); return; }
+  const before = targets.map((o) => !!o.userData.locked);
+  const lockNow = before.some((v) => !v); // any unlocked -> lock all, else unlock all
+  targets.forEach((o) => setLocked(o, lockNow));
+  pushHistory({
+    label: `${lockNow ? 'lock' : 'unlock'} ${targets.length} object(s)`,
+    undo: () => targets.forEach((o, i) => setLocked(o, before[i])),
+    redo: () => targets.forEach((o) => setLocked(o, lockNow)),
+  });
+  toast(
+    lockNow
+      ? `Locked ${targets.length === 1 ? targets[0].name : `${targets.length} items`} — cannot be moved or deleted`
+      : `Unlocked ${targets.length === 1 ? targets[0].name : `${targets.length} items`}`,
+    'ok'
+  );
+}
+
+/* --------------------------- groups ------------------------------- */
+const collapsedGroups = new Set(); // sids of collapsed groups in the outliner
+
+/** Deepest parent shared by every node (objectsRoot when they all live at the top). */
+function commonParentOf(nodes) {
+  const chains = nodes.map((o) => {
+    const c = [];
+    for (let p = o.parent; p; p = p.parent) c.unshift(p);
+    return c;
+  });
+  let common = chains[0]?.[0] || null;
+  for (let i = 1; i < (chains[0]?.length || 0); i++) {
+    const cand = chains[0][i];
+    if (chains.every((ch) => ch[i] === cand)) common = cand;
+    else break;
+  }
+  return common;
+}
+
+/** The 8 corners of a box (used to move a world-space box into a local space). */
+function boxCorners(box) {
+  const { min, max } = box;
+  const out = [];
+  for (const x of [min.x, max.x]) for (const y of [min.y, max.y]) for (const z of [min.z, max.z]) out.push(new THREE.Vector3(x, y, z));
+  return out;
+}
+
+/** Ctrl+G — wrap the selection in a parent group (Photoshop style). */
+function groupSelection() {
+  if (cannyFrozen || cannyGenerating) return;
+  const chosen = selection.filter((o) => o && o.parent && !isLocked(o));
+  if (!chosen.length) { toast('Select objects to group (Ctrl+G)', 'warn'); return; }
+  // An object already inside another selected node travels with that node.
+  const roots = chosen.filter((o) => !chosen.some((p) => p !== o && isAncestor(p, o)));
+  const parent = commonParentOf(roots);
+  if (!parent || parent === scene) { toast('Cannot group these objects', 'warn'); return; }
+
+  parent.updateMatrixWorld(true);
+  const order = roots.slice().sort((a, b) => parent.children.indexOf(a) - parent.children.indexOf(b));
+  const idxs = order.map((o) => parent.children.indexOf(o)).filter((i) => i >= 0);
+  const insertAt = idxs.length ? Math.min(...idxs) : parent.children.length;
+
+  // Bounds in the parent's space — the new group only gets a position (no rotation / scale),
+  // so its local axes stay aligned with the parent and the size readout stays correct.
+  const pBox = new THREE.Box3();
+  for (const o of order) {
+    const wb = new THREE.Box3().setFromObject(o);
+    if (wb.isEmpty()) continue;
+    for (const c of boxCorners(wb)) pBox.expandByPoint(parent.worldToLocal(c));
+  }
+  const size = pBox.isEmpty() ? new THREE.Vector3(1, 1, 1) : pBox.getSize(new THREE.Vector3());
+
+  const group = new THREE.Group();
+  group.userData.kind = 'group';
+  group.userData.sid = newId();
+  group.userData.baseMin = [-size.x / 2, -size.y / 2, -size.z / 2];
+  group.userData.baseMax = [size.x / 2, size.y / 2, size.z / 2];
+  group.name = uniqueName('Group');
+  if (!pBox.isEmpty()) group.position.copy(pBox.getCenter(new THREE.Vector3()));
+
+  const before = order.map(nodeEntry);
+  parent.add(group);
+  moveToIndexIn(parent, group, insertAt);
+  group.updateMatrixWorld(true);
+  // attach() keeps every child exactly where it is on screen
+  for (const o of order) group.attach(o);
+  const after = order.map(nodeEntry);
+  collapsedGroups.delete(group.userData.sid);
+
+  setSelection([group]);
+  pushHistory({
+    label: `group ${order.length} object(s)`,
+    undo: () => {
+      restoreNodes(before);
+      parent.remove(group);
+      disposeHelper(group);
+      setSelection(order.filter((o) => o.parent));
+    },
+    redo: () => {
+      parent.add(group);
+      moveToIndexIn(parent, group, insertAt);
+      for (const e of after) {
+        group.add(e.obj);
+        e.obj.position.copy(e.pos);
+        e.obj.rotation.copy(e.rot);
+        e.obj.scale.copy(e.scale);
+        e.obj.updateMatrixWorld(true);
+      }
+      setSelection([group]);
+    },
+  });
+  toast(`Grouped ${order.length} item(s) into "${group.name}" — Ctrl+Shift+G ungroups`, 'ok');
+}
+
+/** Ctrl+Shift+G — dissolve the selected group, keeping the children where they are. */
+function ungroupSelection() {
+  if (cannyFrozen || cannyGenerating) return;
+  const groups = selection.filter((g) => isGroup(g) && g.parent && !isLocked(g));
+  if (!groups.length) { toast('Select a group to ungroup (Ctrl+Shift+G)', 'warn'); return; }
+  // Only the outermost selected groups: a nested group is carried by its parent.
+  const outer = groups.filter((g) => !groups.some((p) => p !== g && isAncestor(p, g)));
+
+  const plans = outer.map((g) => {
+    const parent = g.parent;
+    const at = parent.children.indexOf(g);
+    const kids = g.children.slice();
+    return {
+      g, parent, at, kids,
+      gBefore: { pos: g.position.clone(), rot: g.rotation.clone(), scale: g.scale.clone() },
+      kidsBefore: kids.map((c) => ({ pos: c.position.clone(), rot: c.rotation.clone(), scale: c.scale.clone() })),
+      kidsAfter: null,
+    };
+  });
+
+  for (const p of plans) {
+    for (const c of p.kids) p.parent.attach(c); // keep world position
+    p.parent.remove(p.g);
+    disposeHelper(p.g);
+    p.kids.forEach((c, i) => moveToIndexIn(p.parent, c, p.at + i));
+  }
+  for (const p of plans) {
+    p.kidsAfter = p.kids.map((c) => ({ pos: c.position.clone(), rot: c.rotation.clone(), scale: c.scale.clone() }));
+    p.kids.forEach((c) => c.updateMatrixWorld(true));
+  }
+
+  const released = plans.flatMap((p) => p.kids);
+  setSelection(released);
+  pushHistory({
+    label: `ungroup ${outer.length} group(s)`,
+    undo: () => {
+      for (const p of plans) {
+        p.parent.add(p.g);
+        moveToIndexIn(p.parent, p.g, p.at);
+        p.g.position.copy(p.gBefore.pos);
+        p.g.rotation.copy(p.gBefore.rot);
+        p.g.scale.copy(p.gBefore.scale);
+        p.kids.forEach((c, i) => {
+          p.g.add(c);
+          c.position.copy(p.kidsBefore[i].pos);
+          c.rotation.copy(p.kidsBefore[i].rot);
+          c.scale.copy(p.kidsBefore[i].scale);
+        });
+        p.g.updateMatrixWorld(true);
+      }
+      setSelection(outer);
+    },
+    redo: () => {
+      for (const p of plans) {
+        p.parent.add(p.g);
+        moveToIndexIn(p.parent, p.g, p.at);
+        p.g.position.copy(p.gBefore.pos);
+        p.g.rotation.copy(p.gBefore.rot);
+        p.g.scale.copy(p.gBefore.scale);
+        p.kids.forEach((c, i) => {
+          p.parent.add(c);
+          c.position.copy(p.kidsAfter[i].pos);
+          c.rotation.copy(p.kidsAfter[i].rot);
+          c.scale.copy(p.kidsAfter[i].scale);
+          moveToIndexIn(p.parent, c, p.at + i);
+        });
+        p.parent.remove(p.g);
+        p.g.updateMatrixWorld(true);
+      }
+      setSelection(released.filter((o) => o.parent));
+    },
+  });
+  toast(`Ungrouped ${outer.length} group(s)`, 'ok');
+}
+
 
 function getBaseSize(obj) {
   const mn = new THREE.Vector3().fromArray(obj.userData.baseMin);
@@ -2228,6 +2534,8 @@ function cloneObjectDeep(src) {
   const copy = src.clone(true);
   copy.traverse((o) => {
     if (o.isMesh) o.material = Array.isArray(o.material) ? o.material.map((m) => m.clone()) : o.material.clone();
+    // A copied group needs fresh ids for everything inside it, or scenes / selections collide
+    if (o !== copy && o.userData?.sid) o.userData.sid = newId();
   });
   copy.userData.sid = newId();
   copy.name = uniqueName(src.name);
@@ -2236,23 +2544,25 @@ function cloneObjectDeep(src) {
 
 function duplicateSelected() {
   if (!selection.length) return;
-  const sources = selection.slice();
+  const sources = selection.filter((o) => o && o.parent && !isLocked(o));
+  if (sources.length < selection.length) toast('Locked object(s) skipped — unlock them to duplicate', 'warn');
+  if (!sources.length) return;
   const copies = sources.map((src) => {
     const copy = cloneObjectDeep(src);
     const w = getBaseSize(src).x * Math.abs(src.scale.x);
     copy.position.x += w + 0.1;
-    objectsRoot.add(copy);
+    src.parent.add(copy); // duplicates stay in the same group as the original
     return copy;
   });
   setSelection(copies);
   pushHistory({
     label: copies.length === 1 ? `duplicate ${sources[0].name}` : `duplicate ${copies.length} objects`,
     undo: () => {
-      copies.forEach((c) => objectsRoot.remove(c));
+      copies.forEach((c) => c.parent?.remove(c));
       setSelection(sources.filter((o) => o.parent));
     },
     redo: () => {
-      copies.forEach((c) => { if (!c.parent) objectsRoot.add(c); });
+      copies.forEach((c, i) => { if (!c.parent) sources[i].parent?.add(c); });
       setSelection(copies);
     },
   });
@@ -2260,38 +2570,31 @@ function duplicateSelected() {
 
 function deleteSelected() {
   if (!selection.length) return;
-  const items = selection.map((obj) => ({
-    obj,
-    index: objectsRoot.children.indexOf(obj),
-  })).sort((a, b) => a.index - b.index);
+  const targets = selection.filter((o) => o && o.parent && !isLocked(o));
+  if (targets.length < selection.length) toast('Locked object(s) skipped — unlock them to delete', 'warn');
+  if (!targets.length) return;
+  // Deleting a group already removes what is inside it.
+  const roots = targets.filter((o) => !targets.some((p) => p !== o && isAncestor(p, o)));
+  const items = roots.map(nodeEntry);
   const prev = selection.slice();
   setSelection([]);
-  items.forEach(({ obj }) => objectsRoot.remove(obj));
+  items.forEach(({ obj }) => obj.parent.remove(obj));
   refreshOutliner();
   pushHistory({
     label: items.length === 1 ? `delete ${items[0].obj.name}` : `delete ${items.length} objects`,
     undo: () => {
-      items.forEach(({ obj, index }) => {
-        objectsRoot.add(obj);
-        moveToIndex(obj, index);
+      items.forEach(({ obj, parent, index }) => {
+        parent.add(obj);
+        moveToIndexIn(parent, obj, index);
       });
       setSelection(prev);
     },
     redo: () => {
       setSelection([]);
-      items.forEach(({ obj }) => objectsRoot.remove(obj));
+      items.forEach(({ obj }) => obj.parent?.remove(obj));
       refreshOutliner();
     },
   });
-}
-
-/** Keeps the outliner order stable when undoing a delete. */
-function moveToIndex(obj, index) {
-  const arr = objectsRoot.children;
-  const cur = arr.indexOf(obj);
-  if (cur < 0 || index < 0 || index >= arr.length || cur === index) return;
-  arr.splice(cur, 1);
-  arr.splice(index, 0, obj);
 }
 
 function setVisible(obj, v) {
@@ -2338,7 +2641,6 @@ function renameObject(obj, newName) {
 /** Replace the whole selection (single click / Esc / after add). */
 function setSelection(objs) {
   if (cannyFrozen || cannyGenerating) return; // selection locked during Canny freeze
-  if (sceneLocked) return; // selection locked while the scene is locked
   const next = [];
   const seen = new Set();
   for (const o of objs || []) {
@@ -2354,7 +2656,7 @@ function setSelection(objs) {
   refreshOutliner();
   updateObjectPanel();
   updateDimsFields();
-  $('btnDup').disabled = $('btnDel').disabled = !selection.length;
+  updateSelectionButtons();
 }
 
 /** Single-select (click without Ctrl). */
@@ -2375,51 +2677,108 @@ function toggleSelect(obj) {
 /* ------------------------------------------------------------------ */
 /* Outliner                                                            */
 /* ------------------------------------------------------------------ */
+function updateSelectionButtons() {
+  const has = selection.length > 0;
+  for (const id of ['btnDup', 'btnDel', 'btnGroup']) {
+    const b = $(id);
+    if (b) b.disabled = !has;
+  }
+  const un = $('btnUngroup');
+  if (un) un.disabled = !selection.some((o) => isGroup(o));
+}
+
 function refreshOutliner() {
   const ul = $('outliner');
   ul.innerHTML = '';
-  $('objCount').textContent = objectsRoot.children.length;
+  const nodes = allNodes();
+  const objectTotal = nodes.filter((o) => !isGroup(o)).length;
+  $('objCount').textContent = objectTotal;
   if (!objectsRoot.children.length) {
     const li = document.createElement('li');
     li.className = 'placeholder';
     li.textContent = 'Add a primitive or import a GLB / splat';
     ul.appendChild(li);
   }
-  for (const obj of objectsRoot.children) {
+
+  const render = (node, depth) => {
+    const group = isGroup(node);
+    const ownLocked = !!node.userData.locked;
+    const locked = isLocked(node);
+    const collapsed = group && collapsedGroups.has(node.userData.sid);
+
     const li = document.createElement('li');
-    if (isSelected(obj)) li.classList.add('selected');
-    if (obj === selected && selection.length > 1) li.classList.add('primary');
-    if (!obj.visible) li.classList.add('hidden-obj');
+    li.style.paddingLeft = `${6 + depth * 13}px`;
+    if (group) li.classList.add('group-row');
+    if (isSelected(node)) li.classList.add('selected');
+    if (node === selected && selection.length > 1) li.classList.add('primary');
+    if (!node.visible) li.classList.add('hidden-obj');
+    if (locked) li.classList.add('locked-obj');
+
+    // collapse / expand triangle (groups only)
+    const twist = document.createElement('button');
+    twist.type = 'button';
+    twist.className = 'twist';
+    twist.textContent = group ? (collapsed ? '▸' : '▾') : '';
+    if (group) {
+      twist.title = collapsed ? 'Expand group' : 'Collapse group';
+      twist.addEventListener('click', (e) => {
+        e.stopPropagation();
+        const sid = node.userData.sid;
+        if (collapsedGroups.has(sid)) collapsedGroups.delete(sid);
+        else collapsedGroups.add(sid);
+        refreshOutliner();
+      });
+    } else {
+      twist.disabled = true;
+      twist.tabIndex = -1;
+    }
 
     const eye = document.createElement('button');
     eye.type = 'button';
     eye.className = 'eye';
-    eye.title = obj.visible ? 'Hide (H)' : 'Show (H)';
-    eye.textContent = obj.visible ? '●' : '○';
-    eye.addEventListener('click', (e) => { e.stopPropagation(); toggleVisible(obj); });
+    eye.title = node.visible ? 'Hide (H)' : 'Show (H)';
+    eye.textContent = node.visible ? '●' : '○';
+    eye.addEventListener('click', (e) => { e.stopPropagation(); toggleVisible(node); });
 
     const nm = document.createElement('span');
     nm.className = 'nm';
-    nm.textContent = obj.name;
+    nm.textContent = node.name;
     nm.title = 'Double-click to rename · Ctrl+click multi-select';
-    nm.addEventListener('dblclick', (e) => { e.stopPropagation(); startRename(li, nm, obj); });
+    nm.addEventListener('dblclick', (e) => { e.stopPropagation(); startRename(nm, node); });
 
-    li.append(eye, nm);
+    const lock = document.createElement('button');
+    lock.type = 'button';
+    lock.className = 'lock' + (ownLocked ? ' on' : '') + (!ownLocked && locked ? ' inherited' : '');
+    lock.textContent = ownLocked ? '🔒' : '🔓';
+    lock.title = ownLocked
+      ? `Unlock this ${group ? 'group' : 'object'} (L)`
+      : locked
+        ? `Locked by a parent group — click to lock this ${group ? 'group' : 'object'} as well (L)`
+        : `Lock this ${group ? 'group' : 'object'} — no move / rotate / scale / delete (L)`;
+    lock.addEventListener('click', (e) => { e.stopPropagation(); toggleLock(node); });
+
+    li.append(twist, eye, nm, lock);
     li.addEventListener('click', (e) => {
-      if (e.ctrlKey || e.metaKey) toggleSelect(obj);
-      else select(obj);
+      if (e.ctrlKey || e.metaKey) toggleSelect(node);
+      else select(node);
     });
     ul.appendChild(li);
-  }
+
+    if (group && !collapsed) node.children.forEach((c) => render(c, depth + 1));
+  };
+
+  objectsRoot.children.forEach((o) => render(o, 0));
+
+  wake(250); // the outliner changed because the scene changed -> redraw
   updateSceneBounds();
-  $('btnDup').disabled = $('btnDel').disabled = !selection.length;
+  updateSelectionButtons();
   const countEl = $('objCount');
   if (countEl && selection.length > 1) {
-    countEl.textContent = `${objectsRoot.children.length} · ${selection.length} sel`;
+    countEl.textContent = `${objectTotal} · ${selection.length} sel`;
   }
 }
 
-function startRename(li, nm, obj) {
+function startRename(nm, obj) {
   const input = document.createElement('input');
   input.value = obj.name;
   nm.replaceWith(input);
@@ -2471,6 +2830,10 @@ function updateObjectPanel() {
   const has = !!selected;
   root.querySelector('#tab-object [data-empty]').hidden = has;
   for (const id of ['objName', 'matColor', 'matRough', 'matMetal']) $(id).disabled = !has;
+  if ($('objLock')) {
+    $('objLock').disabled = !has;
+    $('objLock').checked = has && !!selected.userData.locked;
+  }
   const splat = has && isSplatObj(selected);
   if ($('matControls')) $('matControls').hidden = splat;
   if ($('splatControls')) $('splatControls').hidden = !splat;
@@ -2492,6 +2855,14 @@ function updateObjectPanel() {
 
 on($('objName'), 'change', () => {
   if (selected && $('objName').value.trim()) renameObject(selected, $('objName').value.trim());
+});
+
+/* Per-object / per-group lock (Object tab checkbox) */
+on($('objLock'), 'change', () => {
+  if (!selected) return;
+  const want = $('objLock').checked;
+  if (want === !!selected.userData.locked) return;
+  toggleLock(selected);
 });
 
 /* Material edits: live preview on 'input', one undo step per slider drag / colour pick on 'change' */
@@ -2568,8 +2939,9 @@ function setVal(el, v) {
 function updateDimsFields() {
   const multi = selection.length > 1;
   const has = !!selected;
+  const locked = has && isLocked(selected);
   $('dimsEmpty').hidden = has;
-  $('btnResetScale').disabled = $('btnGround').disabled = !has;
+  $('btnResetScale').disabled = $('btnGround').disabled = !has || locked;
   // Size only makes sense for a single primary object
   if (!has) {
     allDimInputs.forEach((el) => { el.disabled = true; el.value = ''; });
@@ -2579,16 +2951,16 @@ function updateDimsFields() {
   const base = getBaseSize(selected);
   for (const ax of ['x', 'y', 'z']) {
     const flat = base[ax] < EPS;
-    SIZE[ax].disabled = multi || flat; // multi-select: size edits target primary only via lock off path still ok, keep enabled if single
+    SIZE[ax].disabled = multi || flat || locked; // multi-select: size edits target primary only
     if (multi) {
       // Show primary's values; POS/ROT apply as DELTA to the whole set when typed
       SIZE[ax].disabled = true;
       setVal(SIZE[ax], '—');
     } else {
-      SIZE[ax].disabled = flat;
+      SIZE[ax].disabled = flat || locked;
       setVal(SIZE[ax], flat ? '0' : fmt(base[ax] * Math.abs(selected.scale[ax]) * 1000));
     }
-    POS[ax].disabled = ROT[ax].disabled = false;
+    POS[ax].disabled = ROT[ax].disabled = locked;
     setVal(POS[ax], fmt(selected.position[ax] * 1000));
     setVal(ROT[ax], fmt(THREE.MathUtils.radToDeg(selected.rotation[ax])));
   }
@@ -2710,7 +3082,7 @@ function animateSelectionDelta(kind, ax, absoluteValue) {
 
 for (const ax of ['x', 'y', 'z']) {
   on(SIZE[ax], 'change', () => {
-    if (!selected || selection.length > 1) return updateDimsFields(); // size = primary only
+    if (!selected || isLocked(selected) || selection.length > 1) return updateDimsFields(); // size = primary only
     const mm = readNum(SIZE[ax]);
     const base = getBaseSize(selected)[ax];
     if (mm === null || mm <= 0 || base < EPS) { updateDimsFields(); return; }
@@ -2726,7 +3098,7 @@ for (const ax of ['x', 'y', 'z']) {
   });
   on(POS[ax], 'change', () => {
     const mm = readNum(POS[ax]);
-    if (!selected || mm === null) return updateDimsFields();
+    if (!selected || isLocked(selected) || mm === null) return updateDimsFields();
     const metres = mm / 1000;
     if (selection.length > 1) {
       // Same delta applied to every selected object (keeps relative layout)
@@ -2739,7 +3111,7 @@ for (const ax of ['x', 'y', 'z']) {
   });
   on(ROT[ax], 'change', () => {
     const deg = readNum(ROT[ax]);
-    if (!selected || deg === null) return updateDimsFields();
+    if (!selected || isLocked(selected) || deg === null) return updateDimsFields();
     const rad = THREE.MathUtils.degToRad(deg);
     if (selection.length > 1) {
       // Same rotation delta on every selected object
@@ -2755,9 +3127,10 @@ allDimInputs.forEach((el) => on(el, 'keydown', (e) => { if (e.key === 'Enter') e
 
 on($('btnResetScale'), 'click', () => {
   if (!selected) return;
+  if (isLocked(selected)) { toast('Object is locked — unlock it first (L)', 'warn'); return; }
   if (selection.length > 1) {
     // reset scale on all selected
-    selection.forEach((o) => animateTransform(o, { scale: new THREE.Vector3(1, 1, 1) }));
+    selection.filter((o) => !isLocked(o)).forEach((o) => animateTransform(o, { scale: new THREE.Vector3(1, 1, 1) }));
   } else {
     animateTransform(selected, { scale: new THREE.Vector3(1, 1, 1) });
   }
@@ -2765,7 +3138,8 @@ on($('btnResetScale'), 'click', () => {
 on($('btnGround'), 'click', () => {
   if (!selection.length) return;
   // Drop each selected object onto the ground independently
-  const items = selection.slice();
+  const items = selection.filter((o) => !isLocked(o));
+  if (!items.length) { toast('Object is locked — unlock it first (L)', 'warn'); return; }
   items.forEach((obj) => {
     obj.updateMatrixWorld(true);
     const b = new THREE.Box3().setFromObject(obj);
@@ -2914,7 +3288,7 @@ function captureView() {
   };
   if (settings.sceneSaveVis) {
     data.vis = {};
-    for (const o of objectsRoot.children) if (o.userData.sid) data.vis[o.userData.sid] = o.visible;
+    for (const o of allNodes()) if (o.userData.sid) data.vis[o.userData.sid] = o.visible;
   }
   if (settings.sceneSaveEnv) {
     data.env = { sunAz: +settings.sunAz, sun: +settings.sun, ambient: +settings.ambient, shadows: !!settings.shadows };
@@ -3003,7 +3377,7 @@ function setActiveScene(id) {
 /** Applies hidden/visible state stored in a scene. */
 function applySceneVisibility(s) {
   if (!s.vis) return;
-  for (const o of objectsRoot.children) {
+  for (const o of allNodes()) {
     const v = s.vis[o.userData.sid];
     if (typeof v === 'boolean') o.visible = v;
   }
@@ -3035,7 +3409,6 @@ function applySceneEnv(s, duration) {
 }
 
 function goToScene(id, durationMs = (+settings.sceneTransition || 0) * 1000) {
-  if (sceneLocked) return Promise.resolve(); // the lock also freezes the camera
   const s = sceneById(id);
   if (!s) return Promise.resolve();
   setActiveScene(id);
@@ -3068,7 +3441,6 @@ function setPlayingUI() {
 }
 async function playScenes() {
   if (playing) { stopPlaying(); return; }
-  if (sceneLocked) { toast('Scene is locked — unlock it to play scenes.', 'warn'); return; }
   if (scenes.length < 2) { toast('Add at least 2 scenes to play', 'warn'); return; }
   playing = true;
   const token = ++playToken;
@@ -3188,7 +3560,7 @@ async function screenshotAllScenes() {
   btn.disabled = true;
   const prev = {
     pos: camera.position.clone(), target: orbit.target.clone(), fov: camera.fov,
-    vis: objectsRoot.children.map((o) => [o, o.visible]),
+    vis: allNodes().map((o) => [o, o.visible]),
     env: { sunAz: settings.sunAz, sun: settings.sun, ambient: settings.ambient, shadows: settings.shadows },
     active: activeSceneId,
   };
@@ -3202,7 +3574,7 @@ async function screenshotAllScenes() {
       camera.fov = s.cam.fov ?? DEFAULT_FOV;
       camera.updateProjectionMatrix();
       orbit.update();
-      if (s.vis) for (const o of objectsRoot.children) { const v = s.vis[o.userData.sid]; if (typeof v === 'boolean') o.visible = v; }
+      if (s.vis) for (const o of allNodes()) { const v = s.vis[o.userData.sid]; if (typeof v === 'boolean') o.visible = v; }
       if (s.env) { Object.assign(settings, { sunAz: s.env.sunAz, sun: s.env.sun, ambient: s.env.ambient, shadows: s.env.shadows }); applySettings(); }
       toast(`Capturing ${i + 1} / ${scenes.length}: ${s.name}`, 'info', 1500);
       const blob = await capturePngBlob();
@@ -3587,19 +3959,19 @@ async function saveScreenshot() {
 /** Builds the scene GLB (metres) as an ArrayBuffer. */
 function buildGLB() {
   // Gaussian splats can't be stored as glTF meshes -> hide them during export (they are saved separately in the project .zip)
-  const hidden = objectsRoot.children.filter((o) => isSplatObj(o) && o.visible);
+  const hidden = allNodes().filter((o) => isSplatObj(o) && isVisibleInScene(o));
   hidden.forEach((o) => { o.visible = false; });
   const restore = () => hidden.forEach((o) => { o.visible = true; });
   return new Promise((resolve, reject) => {
-    if (!objectsRoot.children.some((o) => o.visible)) { restore(); reject(new Error('Only splats visible — GLB skipped')); return; }
+    if (!allObjects().some((o) => isVisibleInScene(o))) { restore(); reject(new Error('Only splats visible — GLB skipped')); return; }
     new GLTFExporter().parse(objectsRoot, (r) => { restore(); resolve(r); }, (e) => { restore(); reject(e); }, { binary: true, onlyVisible: true });
   });
 }
 
 async function exportGLB() {
-  if (!objectsRoot.children.some((o) => o.visible && !isSplatObj(o))) { toast('Nothing to export — splats are not included in GLB (use Save Project)', 'warn', 6000); return; }
+  if (!allObjects().some((o) => isVisibleInScene(o) && !isSplatObj(o))) { toast('Nothing to export — splats are not included in GLB (use Save Project)', 'warn', 6000); return; }
   try {
-    if (objectsRoot.children.some((o) => o.visible && isSplatObj(o))) toast('Note: Gaussian splats are not included in the GLB', 'warn', 4000);
+    if (allObjects().some((o) => isVisibleInScene(o) && isSplatObj(o))) toast('Note: Gaussian splats are not included in the GLB', 'warn', 4000);
     downloadBlob(new Blob([await buildGLB()], { type: 'model/gltf-binary' }), `${safeName()}.glb`);
     toast(`Exported ${safeName()}.glb (metres, real scale)`, 'ok');
   } catch (err) {
@@ -3611,16 +3983,25 @@ async function exportGLB() {
 /* Project save / load  ->  ONE .zip (project.json + scene.glb)        */
 /* ------------------------------------------------------------------ */
 function serializeObject(obj) {
-  const kind = obj.userData.kind || 'primitive';
   const base = {
-    kind,
+    kind: obj.userData.kind || 'primitive',
     sid: obj.userData.sid,
     name: obj.name,
     visible: obj.visible,
+    locked: !!obj.userData.locked,
     position: obj.position.toArray(),
     rotation: [obj.rotation.x, obj.rotation.y, obj.rotation.z],
     scale: obj.scale.toArray(),
   };
+  if (isGroup(obj)) {
+    // Group: parent row + children, like a Photoshop layer group
+    base.kind = 'group';
+    base.baseMin = obj.userData.baseMin || null;
+    base.baseMax = obj.userData.baseMax || null;
+    base.children = obj.children.map(serializeObject);
+    return base;
+  }
+  const kind = base.kind;
   const m = firstMaterial(obj);
   base.material = m && m.color ? { color: `#${m.color.getHexString()}`, roughness: m.roughness, metalness: m.metalness } : null;
   if (kind === 'glb') {
@@ -3662,13 +4043,13 @@ async function saveProject() {
     const files = [{ name: `${name}.json`, data: new TextEncoder().encode(JSON.stringify(serializeScene())) }];
     // original splat files go into the zip next to the json (duplicates share one file)
     const splatFiles = new Map();
-    for (const o of objectsRoot.children) {
+    for (const o of allNodes()) {
       const d = isSplatObj(o) ? splatStore.get(o)?.data : null;
       if (d && !splatFiles.has(d.id)) splatFiles.set(d.id, { name: `splat_${d.id}.${d.ext}`, data: d.bytes });
     }
     files.push(...splatFiles.values());
     let glbNote = '';
-    if (objectsRoot.children.some((o) => o.visible && !isSplatObj(o))) {
+    if (allObjects().some((o) => isVisibleInScene(o) && !isSplatObj(o))) {
       try {
         files.push({ name: `${name}.glb`, data: new Uint8Array(await buildGLB()) });
       } catch (e) {
@@ -3686,13 +4067,42 @@ async function saveProject() {
   }
 }
 
-/** Rebuilds one scene object from its serialized form and adds it to objectsRoot (no history entry). */
-async function rebuildObject(od, entries = null, splatCache = new Map()) {
-  if (od.kind === 'camera') return; // camera objects were removed from the editor
+/** Rebuilds one scene node from its serialized form and adds it to `parent` (no history entry). */
+async function rebuildObject(od, entries = null, splatCache = new Map(), parent = objectsRoot) {
+  if (od.kind === 'camera') return null; // camera objects were removed from the editor
+
+  if (od.kind === 'group') {
+    const g = new THREE.Group();
+    g.userData.kind = 'group';
+    g.userData.sid = od.sid || newId();
+    g.userData.locked = !!od.locked;
+    g.name = uniqueName(od.name || 'Group');
+    g.position.fromArray(od.position || [0, 0, 0]);
+    g.rotation.set(...(od.rotation || [0, 0, 0]));
+    g.scale.fromArray(od.scale || [1, 1, 1]);
+    g.visible = od.visible !== false;
+    parent.add(g);
+    for (const cd of od.children || []) {
+      try { await rebuildObject(cd, entries, splatCache, g); }
+      catch (err) { console.error(err); toast(`Could not restore "${cd.name}": ${err.message || err}`, 'warn', 6000); }
+    }
+    if (od.baseMin && od.baseMax) {
+      g.userData.baseMin = od.baseMin;
+      g.userData.baseMax = od.baseMax;
+    } else {
+      g.updateMatrixWorld(true);
+      const size = new THREE.Box3().setFromObject(g).getSize(new THREE.Vector3());
+      if (!Number.isFinite(size.x) || size.length() === 0) size.set(1, 1, 1);
+      g.userData.baseMin = [-size.x / 2, -size.y / 2, -size.z / 2];
+      g.userData.baseMax = [size.x / 2, size.y / 2, size.z / 2];
+    }
+    return g;
+  }
+
   let obj;
   if (od.kind === 'splat') {
     const bytes = od.splatFile && entries ? entries.get(od.splatFile) : null;
-    if (!bytes) { toast(`Splat "${od.name}" missing from project file — skipped`, 'warn', 6000); return; }
+    if (!bytes) { toast(`Splat "${od.name}" missing from project file — skipped`, 'warn', 6000); return null; }
     let data = splatCache.get(od.splatFile);
     if (!data) {
       const ext = od.splatFile.split('.').pop().toLowerCase();
@@ -3736,6 +4146,7 @@ async function rebuildObject(od, entries = null, splatCache = new Map()) {
     obj.userData.primType = type;
   }
   obj.userData.sid = od.sid || newId();
+  obj.userData.locked = !!od.locked;
   obj.position.set(0, 0, 0);
   obj.rotation.set(0, 0, 0);
   obj.scale.set(1, 1, 1);
@@ -3750,7 +4161,8 @@ async function rebuildObject(od, entries = null, splatCache = new Map()) {
   obj.scale.fromArray(od.scale || [1, 1, 1]);
   obj.visible = od.visible !== false;
   obj.name = uniqueName(od.name || 'Object');
-  objectsRoot.add(obj);
+  parent.add(obj);
+  return obj;
 }
 
 /** Opens a project .zip (from Save Project) or an older plain .json. */
@@ -3773,6 +4185,7 @@ async function loadProject(file) {
     closeSceneMenu();
     select(null);
     [...objectsRoot.children].forEach((o) => objectsRoot.remove(o));
+    collapsedGroups.clear();
     undoStack.length = 0;
     redoStack.length = 0;
     updateUndoRedoButtons();
@@ -3796,7 +4209,7 @@ async function loadProject(file) {
     } else {
       setView('persp');
     }
-    toast(`Project loaded: ${objectsRoot.children.length} object(s), ${scenes.length} scene(s)`, 'ok');
+    toast(`Project loaded: ${allObjects().length} object(s), ${scenes.length} scene(s)`, 'ok');
   } catch (e) {
     console.error(e);
     toast(`Open failed: ${e.message || e}`, 'error', 7000);
@@ -3868,6 +4281,7 @@ function setMode(mode) {
   if (cannyFrozen || cannyGenerating) return;
   tc.setMode(mode);
   root.querySelectorAll('[data-mode]').forEach((b) => b.classList.toggle('active', b.dataset.mode === mode));
+  wake(250); // the gizmo itself changed shape
 }
 root.querySelectorAll('[data-mode]').forEach((b) => on(b, 'click', () => setMode(b.dataset.mode)));
 on($('btnSpace'), 'click', () => {
@@ -3876,18 +4290,19 @@ on($('btnSpace'), 'click', () => {
   $('btnSpace').textContent = tc.space === 'world' ? 'World' : 'Local';
 });
 root.querySelectorAll('[data-view]').forEach((b) => on(b, 'click', () => {
-  if (cannyFrozen || cannyGenerating || sceneLocked) return;
+  if (cannyFrozen || cannyGenerating) return;
   stopPlaying();
   setView(b.dataset.view);
 }));
 on($('btnFocus'), 'click', () => {
-  if (cannyFrozen || cannyGenerating || sceneLocked) return;
+  if (cannyFrozen || cannyGenerating) return;
   stopPlaying();
   focusSelected();
 });
-on($('btnDup'), 'click', () => { if (!cannyFrozen && !cannyGenerating && !sceneLocked) duplicateSelected(); });
-on($('btnDel'), 'click', () => { if (!cannyFrozen && !cannyGenerating && !sceneLocked) deleteSelected(); });
-on($('btnLock'), 'click', () => setSceneLock(!sceneLocked));
+on($('btnDup'), 'click', () => { if (!cannyFrozen && !cannyGenerating) duplicateSelected(); });
+on($('btnDel'), 'click', () => { if (!cannyFrozen && !cannyGenerating) deleteSelected(); });
+on($('btnGroup'), 'click', groupSelection);
+on($('btnUngroup'), 'click', ungroupSelection);
 on($('btnUndo'), 'click', undo);
 on($('btnRedo'), 'click', redo);
 on($('btnShot'), 'click', saveScreenshot);
@@ -3908,17 +4323,21 @@ root.querySelectorAll('.tabs [data-tab]').forEach((b) =>
   })
 );
 
-// Click-to-select; clicking empty space deselects -> gizmo + box disappear
+// Click-to-select; clicking empty space deselects -> gizmo + box disappear.
+// Click selects the whole group (Figma style); double-click drills into it and selects the child.
 const raycaster = new THREE.Raycaster();
 const ndc = new THREE.Vector2();
 let downAt = null;
+let lastPick = { t: 0, x: 0, y: 0 };
+/** Group entered with a double-click: clicks inside it target the child, not the group. */
+let enteredGroup = null;
 // Capture click start + Ctrl/Cmd so multi-select works even if the key is released mid-click
 on(renderer.domElement, 'pointerdown', (e) => {
   downAt = { x: e.clientX, y: e.clientY, ctrl: e.ctrlKey, meta: e.metaKey };
 });
 on(renderer.domElement, 'pointerup', (e) => {
   if (!downAt || e.button !== 0) return;
-  if (cannyFrozen || cannyGenerating || sceneLocked) { downAt = null; return; }
+  if (cannyFrozen || cannyGenerating) { downAt = null; return; }
   const moved = Math.hypot(e.clientX - downAt.x, e.clientY - downAt.y);
   const additive = !!(downAt.ctrl || downAt.meta || e.ctrlKey || e.metaKey);
   downAt = null;
@@ -3932,13 +4351,22 @@ on(renderer.domElement, 'pointerup', (e) => {
     return true;
   });
   if (!hit) {
+    enteredGroup = null;
     if (!additive) select(null);
+    lastPick.t = 0;
     return;
   }
-  let o = hit.object;
-  while (o.parent && o.parent !== objectsRoot) o = o.parent;
-  if (additive) toggleSelect(o);
-  else select(o);
+  const now = performance.now();
+  const dbl = now - lastPick.t < 420 && Math.hypot(e.clientX - lastPick.x, e.clientY - lastPick.y) < 6;
+  const outer = topLevelNode(hit.object); // the whole group (or the plain object)
+  const inner = innerNode(hit.object);    // the individual object inside it
+  lastPick = { t: now, x: e.clientX, y: e.clientY };
+  if (dbl && isGroup(outer)) enteredGroup = outer; // double-click drills into the group
+  const inside = !!enteredGroup && isAncestor(enteredGroup, hit.object);
+  if (!inside) enteredGroup = null;
+  const target = inside && inner ? inner : outer;
+  if (additive) toggleSelect(target);
+  else select(target);
 });
 
 // Drag & drop import
@@ -3971,23 +4399,22 @@ on(window, 'keydown', (e) => {
     if (mod && k === 's') { e.preventDefault(); saveProject(); return; }
     return;
   }
-  // While the scene is locked: L / Esc unlock and Ctrl+S still saves — nothing else edits.
+  // Ctrl+S saves; Ctrl+G / Ctrl+Shift+G group and ungroup.
   if (mod && k === 's') { e.preventDefault(); saveProject(); return; }
-  if (!mod && !e.altKey && k === 'l') { e.preventDefault(); setSceneLock(!sceneLocked); return; }
-  // Undo / redo stay available even when locked — they are reversible.
+  if (mod && k === 'g') { e.preventDefault(); if (e.shiftKey) ungroupSelection(); else groupSelection(); return; }
+  // Undo / redo stay available while anything is locked — they are reversible.
   if (mod && !e.shiftKey && k === 'z') { e.preventDefault(); undo(); return; }
   if (mod && ((e.shiftKey && k === 'z') || k === 'y')) { e.preventDefault(); redo(); return; }
-  if (sceneLocked) {
-    if (k === 'escape') { e.preventDefault(); setSceneLock(false); return; }
-    return;
-  }
   if (mod && k === 'd') { e.preventDefault(); duplicateSelected(); return; }
   if (mod || e.altKey) return;
+  // L locks / unlocks the selected objects only — the rest of the scene stays editable.
+  if (k === 'l') { e.preventDefault(); toggleLockSelection(); return; }
   if (k === 'pageup') { e.preventDefault(); stopPlaying(); stepScene(-1); return; }
   if (k === 'pagedown') { e.preventDefault(); stopPlaying(); stepScene(1); return; }
   if (k === 'escape') {
     if (!$('sceneMenu').hidden) { closeSceneMenu(); return; }
     if (playing) { stopPlaying(); return; }
+    enteredGroup = null;
     select(null);
     return;
   }
@@ -4014,6 +4441,7 @@ function onResize() {
   overlay.style.width = `${w}px`;
   overlay.style.height = `${h}px`;
   updateExportUI();
+  wake(300); // new canvas size needs a fresh frame
 }
 const ro = new ResizeObserver(onResize);
 ro.observe(viewport);
@@ -4027,6 +4455,10 @@ const _camQuat = new THREE.Quaternion();
 let _splatLastFrame = 0;
 /** True while the mouse / touch is down on the viewport (orbit, pan, gizmo). */
 let canvasPointerDown = false;
+/** Set every frame: did the CAMERA move? (an object drag leaves it still) */
+let splatCameraMoving = false;
+/** Consecutive slow still-frames — a single hitch must not wreck the quality. */
+let splatSlowStreak = 0;
 on(renderer.domElement, 'pointerdown', () => { canvasPointerDown = true; });
 on(window, 'pointerup', () => { canvasPointerDown = false; });
 on(window, 'pointercancel', () => { canvasPointerDown = false; });
@@ -4043,6 +4475,7 @@ function updateSplatLod(now) {
   if (!settings.splatLod) {
     splatMoving = false;
     splatRenderMode = 'full';
+    splatCameraMoving = false;
     return;
   }
   // Per-frame camera delta (not accumulated): the damping tail after a mouse
@@ -4051,12 +4484,38 @@ function updateSplatLod(now) {
   const dRot = 1 - Math.abs(_camQuat.dot(camera.quaternion)); // ~theta^2 / 2
   _camPos.copy(camera.position);
   _camQuat.copy(camera.quaternion);
-  const interacting = canvasPointerDown || (tc && tc.dragging) || playing || cannyGenerating;
-  if (interacting || dPos2 > 1e-5 || dRot > 3e-7) splatLastMotion = now;
+  const cameraMoved = dPos2 > 1e-5 || dRot > 3e-7;
+  splatCameraMoving = cameraMoved;
+  splatFrameMs += (dt - splatFrameMs) * 0.12; // smoothed frame time, every frame
+
+  // Dragging an object (camera still): keep the real gaussians and the held sort.
+  // Only if this GPU genuinely cannot keep up with the drag do we drop the instance
+  // count — a 40 % floor of real gaussians reads as "slightly lighter", never as the
+  // shattered flat-disc preview.
+  if (tc.dragging && !cameraMoved) {
+    splatMoving = false;
+    splatRenderMode = 'full';
+    const cap = Math.max(1, Math.min(splatStillBudget, splatStillMax));
+    if (!splatDragBudget) splatDragBudget = cap;
+    if (now - splatLastTune > 400) {
+      splatLastTune = now;
+      const floor = Math.max(SPLAT_PREVIEW_MAX, Math.round(cap * 0.4));
+      if (splatFrameMs > 50) splatDragBudget = Math.max(floor, Math.round(splatDragBudget * 0.7));
+      else if (splatFrameMs < 24) splatDragBudget = Math.min(cap, Math.round(splatDragBudget * 1.25));
+    }
+    return;
+  }
+  splatDragBudget = 0; // drag over — back to the full still budget
+
+  // Preview is for CAMERA motion (orbit / pan / zoom / playback) only. Dragging an
+  // object leaves the camera still — dropping to the strided preview there is what
+  // made the splat look shattered the moment you grabbed the gizmo.
+  const interacting = playing || cannyGenerating || cameraMoved;
+  if (interacting) splatLastMotion = now;
   const moving = interacting || (now - splatLastMotion) < SPLAT_IDLE_MS;
+  const wasMoving = splatMoving;
   if (moving) {
-    // Auto-tune the preview budget so a heavy cloud still orbits smoothly
-    splatFrameMs += (dt - splatFrameMs) * 0.12;
+    // Auto-tune the preview budget so a heavy cloud still orbits smoothly.
     if (now - splatLastTune > 700) {
       splatLastTune = now;
       if (splatFrameMs > 45 && splatBudget > SPLAT_PREVIEW_MIN) {
@@ -4070,11 +4529,21 @@ function updateSplatLod(now) {
   }
   splatMoving = moving;
   splatRenderMode = moving ? 'preview' : 'full';
+  // Just stopped moving: climb back to full quality immediately instead of
+  // crawling 1.6x every 1.2 s (that slow crawl is what "stays damaged" looked like).
+  if (wasMoving && !moving) {
+    // Back to the quality this GPU has already proven it can hold, at once.
+    splatStillBudget = splatStillMax;
+    splatGrowLeft = Math.max(splatGrowLeft, 8);
+    splatLastGrow = 0;
+    splatLastTune = 0;
+  }
 }
 
 /** Keeps the idle ("full quality") draw inside roughly one frame of this GPU,
  *  so switching back from the preview is immediate instead of a long stall. */
 function tuneStillBudget(dt, now) {
+  if (tc && tc.dragging) return; // editing: keep the quality the user is looking at
   const preset = settings.splatStill || 'auto';
   if (preset !== 'auto') {
     splatStillBudget = preset === 'fast' ? 600000 : SPLAT_STILL_MAX;
@@ -4083,25 +4552,76 @@ function tuneStillBudget(dt, now) {
   if (now - splatLastTune < 500) return;
   splatLastTune = now;
   if (dt > 80) {
-    splatStillBudget = Math.max(SPLAT_STILL_MIN, Math.round(splatStillBudget * 0.6));
+    // One slow frame (a sort, a texture upload, a GC pause) is not a verdict.
+    if (++splatSlowStreak >= 2) {
+      splatStillBudget = Math.max(SPLAT_STILL_MIN, Math.round(splatStillBudget * 0.6));
+      splatStillMax = splatStillBudget; // remember what this GPU really holds
+      splatSlowStreak = 0;
+    }
   } else if (dt < 22 && splatStillBudget < SPLAT_STILL_MAX) {
-    // Fast ramp at session start, then a slow one-step-per-SPLAT_REGROW_MS climb, so
-    // a single hitch can never leave the cloud permanently at low quality.
+    splatSlowStreak = 0;
+    // Fast ramp after any interaction, then a slow one-step-per-SPLAT_REGROW_MS
+    // climb, so a single hitch can never leave the cloud permanently at low quality.
     const fast = splatGrowLeft > 0;
     if (fast || now - splatLastGrow > SPLAT_REGROW_MS) {
       if (fast) splatGrowLeft--;
       splatLastGrow = now;
       splatStillBudget = Math.min(SPLAT_STILL_MAX, Math.round(splatStillBudget * 1.6));
+      splatStillMax = Math.max(splatStillMax, splatStillBudget);
     }
   }
+}
+
+/* ------------------------------------------------------------------ */
+/* Optional perf readout — open the page as /composer?perf=1            */
+/* ------------------------------------------------------------------ */
+const perfOn = (() => { try { return new URLSearchParams(location.search).get('perf') === '1'; } catch { return false; } })();
+const perfBadge = perfOn ? (() => {
+  const d = document.createElement('div');
+  d.id = 'perfBadge';
+  d.style.cssText = 'position:absolute;left:8px;bottom:8px;z-index:6;padding:4px 8px;border-radius:6px;'
+    + 'background:rgba(0,0,0,.66);color:#9fe0a0;font:11px/1.45 ui-monospace,monospace;'
+    + 'pointer-events:none;white-space:pre';
+  viewport.appendChild(d);
+  return d;
+})() : null;
+let perfFrames = 0, perfT0 = 0;
+function perfTick(now) {
+  if (!perfBadge) return;
+  perfFrames++;
+  if (!perfT0) { perfT0 = now; return; }
+  if (now - perfT0 < 500) return;
+  const fps = (perfFrames * 1000) / (now - perfT0);
+  perfFrames = 0;
+  perfT0 = now;
+  let drawn = 0, total = 0;
+  for (const m of splatMeshes) { drawn += m.geometry.instanceCount || 0; total += m.__splat?.liteN || 0; }
+  perfBadge.textContent =
+    `fps ${fps.toFixed(0)}   frame ${splatFrameMs.toFixed(0)} ms\n`
+    + `splat ${(drawn / 1e6).toFixed(2)}M / ${(total / 1e6).toFixed(2)}M   mode ${splatRenderMode}\n`
+    + `budget still ${(splatStillBudget / 1e6).toFixed(2)}M   drag ${splatDragBudget ? (splatDragBudget / 1e6).toFixed(2) + 'M' : '—'}   preview ${(splatBudget / 1e3).toFixed(0)}k`;
 }
 
 function loop() {
   rafId = requestAnimationFrame(loop);
   // While Canny freeze is up the 3D view is covered — skip GL work to save GPU
   if (cannyFrozen) return;
-  orbit.update();
-  updateSplatLod(performance.now());
+
+  const now = performance.now();
+  const damping = orbit.update(); // true while the damping tail is still moving
+  const wasPreview = splatRenderMode === 'preview';
+  updateSplatLod(now);
+  // Preview → full quality switch: that frame MUST be drawn, otherwise the
+  // viewport would stay on the low-quality image.
+  const settled = wasPreview && splatRenderMode === 'full';
+
+  // Render on demand (see wake()): a multi-million splat drawn every frame keeps
+  // the GPU busy even when nothing moves, which makes the whole editor feel slow.
+  const busy = damping || splatMoving || playing || tc.dragging || canvasPointerDown
+    || cannyGenerating || activeTweens.size > 0 || settled
+    || now < wakeUntil;
+  if (!busy) return;
+
   renderDisplay(camera);
 
   const vw = viewport.clientWidth, vh = viewport.clientHeight;
@@ -4113,6 +4633,7 @@ function loop() {
     drawDimensions(octx, selected, camera, vw, vh, 1);
   }
   drawFrameGuide(octx, vw, vh);
+  perfTick(now);
 }
 
 /* ------------------------------------------------------------------ */
@@ -4131,6 +4652,7 @@ let disposed = false;
   undoStack.length = 0; // adding the initial default box shouldn't be undoable
   redoStack.length = 0;
   updateUndoRedoButtons();
+  wake(3000); // first frames + the initial splat quality ramp
   loop();
 })();
 

@@ -87,11 +87,12 @@ export default function SceneComposer() {
         <aside id="left">
           <div className="panel-head">
             <span>Objects <small id="objCount">0</small></span>
-            <span className="mini">
-              <button type="button" id="btnLock" aria-pressed="false" title="Lock scene (L): stop canvas selection and camera movement">🔒 Lock</button>
-              <button type="button" id="btnDup" title="Duplicate (Ctrl+D)">Dup</button>
-              <button type="button" id="btnDel" title="Delete (Del)">Del</button>
-            </span>
+          </div>
+          <div className="panel-actions mini">
+            <button type="button" id="btnGroup" title="Group the selected objects (Ctrl+G)">⊞ Group</button>
+            <button type="button" id="btnUngroup" title="Ungroup the selected group (Ctrl+Shift+G)">⊟ Ungroup</button>
+            <button type="button" id="btnDup" title="Duplicate (Ctrl+D)">Dup</button>
+            <button type="button" id="btnDel" title="Delete (Del)">Del</button>
           </div>
           <ul id="outliner"></ul>
         </aside>
@@ -134,6 +135,7 @@ export default function SceneComposer() {
           <div className="tabpanel" id="tab-object" hidden>
             <p className="empty" data-empty>Select an object.</p>
             <label>Name <input id="objName" type="text" /></label>
+            <label className="inline"><input id="objLock" type="checkbox" /> 🔒 Lock — no move / rotate / scale / delete (L)</label>
             <div id="matControls">
             <label>Color <input id="matColor" type="color" defaultValue="#c8c8c8" /></label>
             <label>Roughness <span className="val" id="matRoughVal">0.50</span>
@@ -324,7 +326,7 @@ export default function SceneComposer() {
         </aside>
       </main>
 
-      <footer id="status">Click select · Ctrl+click multi · W/E/R move·rotate·scale · Shift+rotate = 5° snap · F focus · H hide · L lock · Ctrl+Z/Y undo/redo · Ctrl+S save · Del delete · Esc deselect</footer>
+      <footer id="status">Click select · double-click drills into a group · Ctrl+click multi · W/E/R move·rotate·scale · Shift+rotate = 5° snap · F focus · H hide · L lock object · Ctrl+G group · Ctrl+Shift+G ungroup · Ctrl+Z/Y undo/redo · Ctrl+S save · Del delete · Esc deselect</footer>
       <div id="toast" role="status" aria-live="polite"></div>
       <input id="fileInput" type="file" accept=".glb,.gltf,.ply,.splat" multiple hidden />
       <input id="projectFileInput" type="file" accept=".zip,.json,application/zip,application/json" hidden />

@@ -71,17 +71,33 @@
   padding: 8px 10px; border-bottom: 1px solid var(--line); font-weight: 600;
 }
 .sc-root .panel-head small { color: var(--muted); font-weight: 400; margin-left: 4px; }
+.sc-root .panel-actions {
+  display: flex; flex-wrap: wrap; gap: 4px; padding: 6px 8px;
+  border-bottom: 1px solid var(--line);
+}
 .sc-root .mini button { padding: 2px 7px; font-size: 11px; }
 
 .sc-root #outliner { list-style: none; margin: 0; padding: 4px; }
 .sc-root #outliner li {
-  display: flex; align-items: center; gap: 6px; padding: 5px 6px; border-radius: 5px; cursor: pointer;
+  display: flex; align-items: center; gap: 5px; padding: 5px 6px; border-radius: 5px; cursor: pointer;
 }
 .sc-root #outliner li:hover { background: var(--panel-2); }
 .sc-root #outliner li.selected { background: color-mix(in srgb, var(--accent) 22%, transparent); }
 .sc-root #outliner li.selected.primary { box-shadow: inset 3px 0 0 var(--accent); }
 .sc-root #outliner li.hidden-obj .nm { opacity: .45; }
-.sc-root #outliner .eye { border: 0; background: none; padding: 0 2px; color: var(--muted); }
+.sc-root #outliner li.group-row .nm { font-weight: 600; }
+.sc-root #outliner li.locked-obj .nm { opacity: .62; font-style: italic; }
+.sc-root #outliner .eye,
+.sc-root #outliner .twist,
+.sc-root #outliner .lock {
+  border: 0; background: none; padding: 0 2px; color: var(--muted);
+  font-size: 11px; line-height: 1; flex: none;
+}
+.sc-root #outliner .twist { width: 11px; font-size: 9px; }
+.sc-root #outliner .twist:disabled { opacity: 0; cursor: default; }
+.sc-root #outliner .lock:hover { color: var(--text); }
+.sc-root #outliner .lock.on { color: var(--accent); }
+.sc-root #outliner .lock.inherited { opacity: .55; }
 .sc-root #outliner .nm { flex: 1; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
 .sc-root #outliner input { width: 100%; background: var(--bg); border: 1px solid var(--accent); border-radius: 4px; padding: 2px 4px; }
 .sc-root #outliner .placeholder { color: var(--muted); cursor: default; }
@@ -107,18 +123,6 @@
 }
 .sc-root #cannyBusy[hidden] { display: none !important; }
 .sc-root #viewport.canny-frozen #overlay { visibility: hidden; }
-/* Scene lock (Objects tab → 🔒 Lock): no canvas selection, no camera movement */
-.sc-root.scene-locked #viewport { cursor: not-allowed; }
-.sc-root.scene-locked #viewport::after {
-  content: '🔒 Scene locked';
-  position: absolute; top: 12px; left: 12px; z-index: 3;
-  padding: 4px 9px; border-radius: 999px;
-  background: rgba(0,0,0,.62); border: 1px solid var(--accent);
-  color: var(--accent); font-size: 11px; font-weight: 600; letter-spacing: .02em;
-  pointer-events: none;
-}
-.sc-root.scene-locked #outliner li { opacity: .55; }
-.sc-root.scene-locked #outliner li.selected { opacity: 1; }
 .sc-root .depth-slider-group {
   align-items: center;
   gap: 8px;
