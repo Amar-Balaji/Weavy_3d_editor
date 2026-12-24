@@ -1240,7 +1240,10 @@ function applyFocal() {
   syncFocalUI();
 }
 
-const NEAR_MIN_MM = 1, NEAR_MAX_MM = 3000;
+const NEAR_MIN_MM = 1;
+/** Only a sanity stop (1000 m, still inside the 2000 m far plane) — effectively unlimited.
+ *  The slider's own max is 10000 mm in the markup and grows if a larger value is typed. */
+const NEAR_MAX_MM = 1000000;
 /**
  * Near clipping plane (mm). Everything closer to the camera than this is cut
  * away: meshes by the camera's own near plane, gaussian splats by uNearClip in
@@ -1258,7 +1261,12 @@ function applyNearClip() {
   const out = $('nearClipVal');
   if (out) out.textContent = mm >= 1000 ? `${(mm / 1000).toFixed(2)} m` : `${Math.round(mm)} mm`;
   const slider = $('nearClip');
-  if (slider && document.activeElement !== slider) slider.value = String(mm);
+  if (slider) {
+    // Grow only: raising the max mid-drag would snap the thumb. A typed value above
+    // the current range widens it so the thumb still shows where the plane is.
+    if (mm > +slider.max) slider.max = String(Math.ceil(mm));
+    if (document.activeElement !== slider) slider.value = String(mm);
+  }
   const num = $('nearClipNum');
   if (num && document.activeElement !== num) num.value = String(Math.round(mm));
 }

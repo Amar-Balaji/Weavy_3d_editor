@@ -244,10 +244,10 @@ export default function SceneComposer() {
             <h4>Near clipping plane</h4>
             <label htmlFor="nearClip" title="Everything closer to the camera than this is cut away — meshes and gaussian splats alike">Near clip <span className="val" id="nearClipVal">10 mm</span></label>
             <div className="clip-row">
-              <input id="nearClip" type="range" min="1" max="3000" step="1" defaultValue="10" aria-label="Near clipping plane slider (mm)" />
-              <input id="nearClipNum" type="number" min="1" max="3000" step="1" defaultValue="10" aria-label="Near clipping plane in millimetres" title="Type an exact distance in mm" />
+              <input id="nearClip" type="range" min="1" max="10000" step="1" defaultValue="10" aria-label="Near clipping plane slider (mm)" />
+              <input id="nearClipNum" type="number" min="1" step="1" defaultValue="10" aria-label="Near clipping plane in millimetres" title="Type any distance in mm — no upper limit" />
             </div>
-            <p className="note">Cuts away everything closer to the camera than this distance, so you can fly inside a room or a gaussian splat and look through the near wall. Drag the slider or type an exact mm value. Splats are cropped in the splat shader, meshes by the camera itself. Applies to the viewport, screenshots, Canny, Depth and Transfer to Weavy.</p>
+            <p className="note">Cuts away everything closer to the camera than this distance, so you can fly inside a room or a gaussian splat and look through the near wall. Drag the slider or type any exact mm value — there is no upper limit (the slider widens to fit what you type). Splats are cropped in the splat shader, meshes by the camera itself. Applies to the viewport, screenshots, Canny, Depth and Transfer to Weavy.</p>
 
             <h4>Performance</h4>
             <label className="inline"><input id="splatLod" type="checkbox" /> Fast Gaussian-splat preview while moving</label>
