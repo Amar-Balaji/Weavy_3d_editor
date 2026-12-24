@@ -266,6 +266,7 @@ const DEFAULTS = {
   shotRes: '2048', transparent: false, gridInShot: false,
   weavyUrl: '', openWeavy: true, fileName: 'scene',
   bg: '#1d1f24', ambient: 0.6, sun: 2.2, sunAz: 35, shadows: true, grid: true,
+  focal: 30, // camera lens in mm (35 mm full-frame equivalent) — drives camera.fov
   sceneSaveVis: true, sceneSaveEnv: false, sceneTransition: 1.2, scenePause: 1.5,
   splatLod: true, // fast preview while the camera moves, full quality when still
   splatStill: 'auto', // idle detail: 'auto' | 'fast' | 'max'
@@ -279,11 +280,12 @@ const BINDINGS = {
   shotRes: 'shotRes', transparent: 'shotTransparent', gridInShot: 'shotGrid',
   weavyUrl: 'weavyUrl', openWeavy: 'openWeavy', fileName: 'fileName',
   bg: 'bgColor', ambient: 'ambientInt', sun: 'sunInt', sunAz: 'sunAz', shadows: 'shadows', grid: 'showGrid',
+  focal: 'focalLength',
   sceneSaveVis: 'sceneSaveVis', sceneSaveEnv: 'sceneSaveEnv', sceneTransition: 'sceneTransition', scenePause: 'scenePause',
   splatLod: 'splatLod',
   splatStill: 'splatStill',
 };
-const NUMERIC_KEYS = new Set(['ambient', 'sun', 'sunAz', 'sceneTransition', 'scenePause', 'customW', 'customH']);
+const NUMERIC_KEYS = new Set(['ambient', 'sun', 'sunAz', 'sceneTransition', 'scenePause', 'customW', 'customH', 'focal']);
 
 async function loadSettings() {
   try { Object.assign(settings, JSON.parse(localStorage.getItem('sc-settings') || '{}')); } catch (e) { console.warn(e); }
@@ -301,6 +303,7 @@ function syncSettingsUI() {
     if (el.type === 'checkbox') el.checked = !!settings[key];
     else el.value = settings[key];
   }
+  syncFocalUI();
   updateExportUI();
 }
 function bindSettings() {
@@ -342,7 +345,15 @@ const scene = new THREE.Scene();
 const bgColor = new THREE.Color(DEFAULTS.bg);
 scene.background = bgColor;
 
-const DEFAULT_FOV = 45;
+// Lens model: camera.fov is the VERTICAL field of view, and focal lengths are
+// quoted for a 35 mm full-frame sensor (24 mm high) -> f = 12 / tan(vfov / 2).
+const SENSOR_H_MM = 24;
+const FOCAL_MIN = 8, FOCAL_MAX = 200;
+const clampFocal = (mm) => Math.round(THREE.MathUtils.clamp(+mm || DEFAULTS.focal, FOCAL_MIN, FOCAL_MAX));
+const focalToFov = (mm) => THREE.MathUtils.radToDeg(2 * Math.atan(SENSOR_H_MM / 2 / clampFocal(mm)));
+const fovToFocal = (fov) => SENSOR_H_MM / 2 / Math.tan(THREE.MathUtils.degToRad(THREE.MathUtils.clamp(+fov || 45, 1, 179)) / 2);
+
+const DEFAULT_FOV = focalToFov(DEFAULTS.focal); // 30 mm ≈ 43.6° vertical
 const camera = new THREE.PerspectiveCamera(DEFAULT_FOV, 1, 0.01, 2000);
 camera.position.set(4, 3, 5);
 
@@ -1186,6 +1197,25 @@ function applyShiftRotSnap(on) {
   }
 }
 
+/** Writes the lens into the panel controls (slider + mm / ° readout). */
+function syncFocalUI() {
+  const slider = $('focalLength');
+  if (slider) slider.value = settings.focal;
+  const out = $('focalVal');
+  if (out) out.textContent = `${Math.round(settings.focal)} mm · ${focalToFov(settings.focal).toFixed(1)}°`;
+}
+
+/** Pushes settings.focal (mm, 35 mm equivalent) onto the camera + the readout. */
+function applyFocal() {
+  settings.focal = clampFocal(settings.focal);
+  const fov = focalToFov(settings.focal);
+  if (camera.fov !== fov) {
+    camera.fov = fov;
+    camera.updateProjectionMatrix();
+  }
+  syncFocalUI();
+}
+
 function applySettings() {
   bgColor.set(settings.bg);
   ambient.intensity = +settings.ambient;
@@ -1201,7 +1231,8 @@ function applySettings() {
     tc.setRotationSnap(+settings.rotSnap > 0 ? THREE.MathUtils.degToRad(+settings.rotSnap) : null);
   }
   if (typeof syncDisplayModeUI === 'function') syncDisplayModeUI();
-  wake(300); // lights / grid / shadows changed
+  applyFocal();
+  wake(300); // lights / grid / shadows / lens changed
 }
 
 /* ------------------------------------------------------------------ */
@@ -3248,7 +3279,7 @@ function setView(kind) {
   }[kind].normalize();
   const targetPos = t.clone().addScaledVector(dir, d);
   setActiveScene(null);
-  animateCamera(targetPos, t, 400, DEFAULT_FOV);
+  animateCamera(targetPos, t, 400); // keep the current lens
 }
 function focusSelected() {
   if (!selection.length) return setView('persp');
@@ -3265,7 +3296,7 @@ function focusSelected() {
 /* ------------------------------------------------------------------ */
 /* SCENES (SketchUp-style saved views)                                 */
 /* ------------------------------------------------------------------ */
-// scene = { id, name, cam: { position, target, fov }, vis?: { [objectSid]: boolean }, env?: { sunAz, sun, ambient, shadows } }
+// scene = { id, name, cam: { position, target, focal, fov }, vis?: { [objectSid]: boolean }, env?: { sunAz, sun, ambient, shadows } }
 let scenes = [];
 let activeSceneId = null;
 let menuSceneId = null;
@@ -3274,6 +3305,8 @@ let playToken = 0;
 
 const cloneScenes = (arr) => JSON.parse(JSON.stringify(arr));
 const sceneById = (id) => scenes.find((s) => s.id === id) || null;
+/** Lens of a saved scene — new files store `focal`, older ones only `fov`. */
+const sceneFocalOf = (s) => clampFocal(s.cam?.focal || fovToFocal(s.cam?.fov));
 
 function nextSceneName() {
   const names = new Set(scenes.map((s) => s.name));
@@ -3284,7 +3317,7 @@ function nextSceneName() {
 
 function captureView() {
   const data = {
-    cam: { position: camera.position.toArray(), target: orbit.target.toArray(), fov: camera.fov },
+    cam: { position: camera.position.toArray(), target: orbit.target.toArray(), focal: +settings.focal, fov: camera.fov },
   };
   if (settings.sceneSaveVis) {
     data.vis = {};
@@ -3414,12 +3447,16 @@ function goToScene(id, durationMs = (+settings.sceneTransition || 0) * 1000) {
   setActiveScene(id);
   applySceneVisibility(s);
   applySceneEnv(s, durationMs);
+  const focal = sceneFocalOf(s);
+  settings.focal = focal;
+  saveSettings();
+  syncFocalUI(); // lens slider + readout follow the scene while the view flies
   return new Promise((resolve) => {
     animateCamera(
       new THREE.Vector3().fromArray(s.cam.position),
       new THREE.Vector3().fromArray(s.cam.target),
       durationMs,
-      s.cam.fov ?? DEFAULT_FOV,
+      focalToFov(focal),
       resolve
     );
   });
@@ -3561,7 +3598,7 @@ async function screenshotAllScenes() {
   const prev = {
     pos: camera.position.clone(), target: orbit.target.clone(), fov: camera.fov,
     vis: allNodes().map((o) => [o, o.visible]),
-    env: { sunAz: settings.sunAz, sun: settings.sun, ambient: settings.ambient, shadows: settings.shadows },
+    env: { sunAz: settings.sunAz, sun: settings.sun, ambient: settings.ambient, shadows: settings.shadows, focal: settings.focal },
     active: activeSceneId,
   };
   try {
@@ -3569,13 +3606,16 @@ async function screenshotAllScenes() {
       const s = scenes[i];
       cancelTween('camera');
       cancelTween('env');
-      camera.position.fromArray(s.cam.position);
-      orbit.target.fromArray(s.cam.target);
-      camera.fov = s.cam.fov ?? DEFAULT_FOV;
-      camera.updateProjectionMatrix();
-      orbit.update();
       if (s.vis) for (const o of allNodes()) { const v = s.vis[o.userData.sid]; if (typeof v === 'boolean') o.visible = v; }
       if (s.env) { Object.assign(settings, { sunAz: s.env.sunAz, sun: s.env.sun, ambient: s.env.ambient, shadows: s.env.shadows }); applySettings(); }
+      // the lens goes on AFTER applySettings() so it isn't snapped back to the current one
+      const focal = sceneFocalOf(s);
+      settings.focal = focal;
+      camera.position.fromArray(s.cam.position);
+      orbit.target.fromArray(s.cam.target);
+      camera.fov = focalToFov(focal);
+      camera.updateProjectionMatrix();
+      orbit.update();
       toast(`Capturing ${i + 1} / ${scenes.length}: ${s.name}`, 'info', 1500);
       const blob = await capturePngBlob();
       downloadBlob(blob, `${safeName()}_${String(i + 1).padStart(2, '0')}_${cleanFile(s.name) || 'scene'}.png`);
@@ -4028,7 +4068,7 @@ function serializeScene() {
     savedAt: new Date().toISOString(),
     units: 'm',
     settings: { ...settings },
-    view: { position: camera.position.toArray(), target: orbit.target.toArray(), fov: camera.fov },
+    view: { position: camera.position.toArray(), target: orbit.target.toArray(), fov: camera.fov, focal: +settings.focal },
     objects: objectsRoot.children.map(serializeObject),
     scenes: cloneScenes(scenes),
     activeScene: activeSceneId,
@@ -4190,6 +4230,9 @@ async function loadProject(file) {
     redoStack.length = 0;
     updateUndoRedoButtons();
     if (data.settings) Object.assign(settings, data.settings);
+    // the saved view's lens wins over the saved settings (older files only have fov)
+    if (data.view?.focal) settings.focal = clampFocal(data.view.focal);
+    else if (data.view?.fov) settings.focal = clampFocal(fovToFocal(data.view.fov));
     settings.fileName = file.name.replace(/\.(zip|json)$/i, '');
     saveSettings();
     syncSettingsUI();
@@ -4205,7 +4248,7 @@ async function loadProject(file) {
     if (startScene) {
       goToScene(startScene.id, 600);
     } else if (data.view?.position && data.view?.target) {
-      animateCamera(new THREE.Vector3().fromArray(data.view.position), new THREE.Vector3().fromArray(data.view.target), 400, data.view.fov ?? DEFAULT_FOV);
+      animateCamera(new THREE.Vector3().fromArray(data.view.position), new THREE.Vector3().fromArray(data.view.target), 400, focalToFov(settings.focal));
     } else {
       setView('persp');
     }

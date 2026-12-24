@@ -236,6 +236,11 @@ export default function SceneComposer() {
             <label className="inline"><input id="shadows" type="checkbox" /> Shadows</label>
             <label className="inline"><input id="showGrid" type="checkbox" /> Grid</label>
 
+            <h4>Camera lens</h4>
+            <label htmlFor="focalLength" title="35 mm full-frame equivalent — lower is wider, higher is tighter">Focal length <span className="val" id="focalVal">30 mm · 43.6°</span>
+              <input id="focalLength" type="range" min="8" max="200" step="1" defaultValue="30" /></label>
+            <p className="note">One lens for the viewport, screenshots and every scene. Persp / Front / Top / Right keep the current lens; a saved scene remembers the lens it was taken with.</p>
+
             <h4>Performance</h4>
             <label className="inline"><input id="splatLod" type="checkbox" /> Fast Gaussian-splat preview while moving</label>
             <label>Detail when still
