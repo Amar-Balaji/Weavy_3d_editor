@@ -326,6 +326,21 @@ function bindSettings() {
       updateExportUI();
     });
   }
+
+  // Near clip also has a typed mm box next to the slider — same setting, live while typing
+  const nearNum = $('nearClipNum');
+  if (nearNum) {
+    const commit = (normalise) => {
+      const v = parseFloat(String(nearNum.value).replace(',', '.'));
+      settings.nearClip = Number.isFinite(v) && v > 0 ? v : DEFAULTS.nearClip;
+      saveSettings();
+      applySettings();
+      if (normalise) nearNum.value = String(Math.round(settings.nearClip)); // clamped / empty -> show the real value
+    };
+    on(nearNum, 'input', () => commit(false));
+    on(nearNum, 'change', () => commit(true));
+    on(nearNum, 'keydown', (e) => { if (e.key === 'Enter') { commit(true); nearNum.blur(); } });
+  }
 }
 
 /* ------------------------------------------------------------------ */
@@ -1244,6 +1259,8 @@ function applyNearClip() {
   if (out) out.textContent = mm >= 1000 ? `${(mm / 1000).toFixed(2)} m` : `${Math.round(mm)} mm`;
   const slider = $('nearClip');
   if (slider && document.activeElement !== slider) slider.value = String(mm);
+  const num = $('nearClipNum');
+  if (num && document.activeElement !== num) num.value = String(Math.round(mm));
 }
 
 function applySettings() {

@@ -173,6 +173,13 @@
 .sc-root .xyz small { color: #5f636c; }
 .sc-root .xyz input:disabled { opacity: .45; }
 .sc-root .row { display: flex; gap: 6px; margin-top: 10px; flex-wrap: wrap; }
+/* Near clip: slider + typed mm box on one line */
+.sc-root .clip-row { display: grid; grid-template-columns: 1fr 76px; gap: 6px; align-items: center; margin: 0 0 8px; }
+.sc-root .clip-row input[type=range] { padding: 0 !important; accent-color: var(--accent); }
+.sc-root .clip-row input[type=number] {
+  background: var(--bg); border: 1px solid var(--line); border-radius: 5px;
+  padding: 5px 6px; color: var(--text); font-variant-numeric: tabular-nums;
+}
 .sc-root .readout { margin: 0; font-variant-numeric: tabular-nums; font-weight: 600; color: var(--accent); }
 .sc-root .note { color: var(--muted); font-size: 11px; margin: 10px 0; }
 .sc-root .empty { color: var(--muted); font-style: italic; }
