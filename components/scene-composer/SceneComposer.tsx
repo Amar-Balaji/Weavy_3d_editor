@@ -241,6 +241,11 @@ export default function SceneComposer() {
               <input id="focalLength" type="range" min="8" max="200" step="1" defaultValue="30" /></label>
             <p className="note">One lens for the viewport, screenshots and every scene. Persp / Front / Top / Right keep the current lens; a saved scene remembers the lens it was taken with.</p>
 
+            <h4>Near clipping plane</h4>
+            <label htmlFor="nearClip" title="Everything closer to the camera than this is cut away — meshes and gaussian splats alike">Near clip <span className="val" id="nearClipVal">10 mm</span>
+              <input id="nearClip" type="range" min="1" max="3000" step="1" defaultValue="10" /></label>
+            <p className="note">Cuts away everything closer to the camera than this distance, so you can fly inside a room or a gaussian splat and look through the near wall. Splats are cropped in the splat shader, meshes by the camera itself. Applies to the viewport, screenshots, Canny, Depth and Transfer to Weavy.</p>
+
             <h4>Performance</h4>
             <label className="inline"><input id="splatLod" type="checkbox" /> Fast Gaussian-splat preview while moving</label>
             <label>Detail when still

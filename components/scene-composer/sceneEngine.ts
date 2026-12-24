@@ -267,6 +267,7 @@ const DEFAULTS = {
   weavyUrl: '', openWeavy: true, fileName: 'scene',
   bg: '#1d1f24', ambient: 0.6, sun: 2.2, sunAz: 35, shadows: true, grid: true,
   focal: 30, // camera lens in mm (35 mm full-frame equivalent) — drives camera.fov
+  nearClip: 10, // near clipping plane in mm — crops meshes + gaussian splats
   sceneSaveVis: true, sceneSaveEnv: false, sceneTransition: 1.2, scenePause: 1.5,
   splatLod: true, // fast preview while the camera moves, full quality when still
   splatStill: 'auto', // idle detail: 'auto' | 'fast' | 'max'
@@ -281,11 +282,12 @@ const BINDINGS = {
   weavyUrl: 'weavyUrl', openWeavy: 'openWeavy', fileName: 'fileName',
   bg: 'bgColor', ambient: 'ambientInt', sun: 'sunInt', sunAz: 'sunAz', shadows: 'shadows', grid: 'showGrid',
   focal: 'focalLength',
+  nearClip: 'nearClip',
   sceneSaveVis: 'sceneSaveVis', sceneSaveEnv: 'sceneSaveEnv', sceneTransition: 'sceneTransition', scenePause: 'scenePause',
   splatLod: 'splatLod',
   splatStill: 'splatStill',
 };
-const NUMERIC_KEYS = new Set(['ambient', 'sun', 'sunAz', 'sceneTransition', 'scenePause', 'customW', 'customH', 'focal']);
+const NUMERIC_KEYS = new Set(['ambient', 'sun', 'sunAz', 'sceneTransition', 'scenePause', 'customW', 'customH', 'focal', 'nearClip']);
 
 async function loadSettings() {
   try { Object.assign(settings, JSON.parse(localStorage.getItem('sc-settings') || '{}')); } catch (e) { console.warn(e); }
@@ -582,6 +584,8 @@ const splatStore = new WeakMap();
 const splatMeshes = new Set(); // live splat meshes (sorted every frame they are visible)
 const splatTextures = new Set();
 const SPLAT_UP_ROT = { ydown: [Math.PI, 0, 0], yup: [0, 0, 0], zup: [-Math.PI / 2, 0, 0] };
+/** Near clipping plane (metres) shared by every splat material — see applyNearClip(). */
+const SPLAT_NEAR = { value: 0.01 };
 
 /* LOD: while the view is moving, draw a small evenly-strided subset as flat
    discs (cheap depth sort + cheap fragment). ~150 ms after the last movement
@@ -894,6 +898,7 @@ uniform mat4 modelViewMatrix; uniform mat4 projectionMatrix;
 uniform sampler2D uCentre; uniform sampler2D uCovA; uniform sampler2D uCovB; uniform sampler2D uColour;
 uniform vec2 uViewport; uniform vec2 uFocal; uniform float uScale; uniform float uOpacity;
 uniform float uLod; uniform float uPreviewPx;
+uniform float uNearClip; // metres — splats nearer than this are cut away (near clipping plane)
 in vec3 position; in float splatIndex;
 out vec4 vColour; out vec2 vUv;
 void main() {
@@ -903,10 +908,13 @@ void main() {
   vec3 c = texelFetch(uCentre, tc, 0).xyz;
   vec4 cam = modelViewMatrix * vec4(c, 1.0);
   vec4 clip = projectionMatrix * cam;
+  float depth = -cam.z;
   float lim = 1.2 * clip.w;
-  if (cam.z > -0.01 || clip.x < -lim || clip.x > lim || clip.y < -lim || clip.y > lim) { gl_Position = vec4(0.0, 0.0, 2.0, 1.0); return; }
+  if (depth < uNearClip || clip.x < -lim || clip.x > lim || clip.y < -lim || clip.y > lim) { gl_Position = vec4(0.0, 0.0, 2.0, 1.0); return; }
+  // Soften the cut so a splat does not pop as its centre crosses the plane
+  float fade = smoothstep(uNearClip, uNearClip + max(uNearClip * 0.05, 1e-4), depth);
   vec4 col = texelFetch(uColour, tc, 0);
-  vColour = vec4(col.rgb, col.a * uOpacity);
+  vColour = vec4(col.rgb, col.a * uOpacity * fade);
   vec2 ndc = clip.xy / clip.w;
   if (uLod > 0.5) {
     // Preview: constant-size disc, no covariance / Jacobian work at all
@@ -990,6 +998,7 @@ function createSplatMesh(data) {
       uViewport: { value: new THREE.Vector2(1, 1) }, uFocal: { value: new THREE.Vector2(1, 1) },
       uScale: { value: 1 }, uOpacity: { value: 1 },
       uLod: { value: 0 }, uPreviewPx: { value: 1.9 },
+      uNearClip: SPLAT_NEAR,
     },
     transparent: true,
     depthTest: true,
@@ -1216,6 +1225,27 @@ function applyFocal() {
   syncFocalUI();
 }
 
+const NEAR_MIN_MM = 1, NEAR_MAX_MM = 3000;
+/**
+ * Near clipping plane (mm). Everything closer to the camera than this is cut
+ * away: meshes by the camera's own near plane, gaussian splats by uNearClip in
+ * the splat vertex shader (they are billboards, so the GPU never clips them).
+ */
+function applyNearClip() {
+  const mm = THREE.MathUtils.clamp(+settings.nearClip || DEFAULTS.nearClip, NEAR_MIN_MM, NEAR_MAX_MM);
+  settings.nearClip = mm;
+  const near = mm / 1000;
+  SPLAT_NEAR.value = near;
+  if (camera.near !== near) {
+    camera.near = near;
+    camera.updateProjectionMatrix();
+  }
+  const out = $('nearClipVal');
+  if (out) out.textContent = mm >= 1000 ? `${(mm / 1000).toFixed(2)} m` : `${Math.round(mm)} mm`;
+  const slider = $('nearClip');
+  if (slider && document.activeElement !== slider) slider.value = String(mm);
+}
+
 function applySettings() {
   bgColor.set(settings.bg);
   ambient.intensity = +settings.ambient;
@@ -1232,6 +1262,7 @@ function applySettings() {
   }
   if (typeof syncDisplayModeUI === 'function') syncDisplayModeUI();
   applyFocal();
+  applyNearClip();
   wake(300); // lights / grid / shadows / lens changed
 }
 
