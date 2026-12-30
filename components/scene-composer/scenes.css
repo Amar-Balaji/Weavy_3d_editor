@@ -1,119 +1,135 @@
-/* SketchUp-style scenes bar (sits on top of the 3D viewport) */
-.sc-root #scenesBar {
-  position: absolute;
-  top: 8px;
-  left: 8px;
-  right: 8px;
-  z-index: 4;
-  display: flex;
-  align-items: flex-start;
-  gap: 6px;
-  pointer-events: none; /* only the tabs/buttons catch clicks; the rest goes to the 3D view */
-}
-.sc-root #scenesBar > * { pointer-events: auto; }
+/* Saved views bar (docked above the viewport, Blender/SketchUp style) */
 
 .sc-root #sceneTabs {
   display: flex;
+  align-items: center;
   gap: 4px;
   flex: 1;
   min-width: 0;
   overflow-x: auto;
-  scrollbar-width: thin;
-  padding-bottom: 2px;
+  scrollbar-width: none;
 }
 
 .sc-root .scene-tab {
-  flex-shrink: 0;
-  background: rgba(31, 33, 38, 0.86);
-  backdrop-filter: blur(6px);
-  border: 1px solid var(--line);
-  border-radius: 6px;
-  padding: 5px 12px;
-  max-width: 180px;
+  flex: none;
+  max-width: 160px;
+  height: 24px;
+  padding: 0 10px;
+  border: 1px solid var(--line-soft);
+  border-radius: 3px;
+  background: var(--btn);
+  color: var(--text);
+  font-size: 11px;
   overflow: hidden;
   text-overflow: ellipsis;
+  white-space: nowrap;
 }
-.sc-root .scene-tab:hover { background: rgba(46, 49, 56, 0.95); }
+
+.sc-root .scene-tab:hover {
+  background: var(--btn-hover);
+}
+
 .sc-root .scene-tab.active {
-  background: var(--accent);
-  border-color: var(--accent);
-  color: #fff;
+  border-color: var(--accent-dim);
+  background: var(--accent-dim);
+  color: #10171a;
   font-weight: 600;
 }
+
 .sc-root .scene-rename {
-  flex-shrink: 0;
-  width: 130px;
-  background: var(--bg);
+  flex: none;
+  width: 132px;
+  height: 24px;
+  padding: 0 6px;
   border: 1px solid var(--accent);
-  border-radius: 6px;
-  padding: 5px 8px;
+  border-radius: 3px;
+  background: var(--sunken);
   color: var(--text);
+  font-size: 11px;
 }
 
 .sc-root .scene-empty {
-  align-self: center;
+  flex: none;
   color: var(--muted);
+  font-size: 11px;
   font-style: italic;
-  background: rgba(31, 33, 38, 0.7);
-  padding: 5px 10px;
-  border-radius: 6px;
   white-space: nowrap;
   overflow: hidden;
   text-overflow: ellipsis;
   pointer-events: none;
 }
 
-.sc-root .scene-actions { display: flex; gap: 4px; flex-shrink: 0; }
 .sc-root .scene-actions button {
-  background: rgba(31, 33, 38, 0.86);
-  backdrop-filter: blur(6px);
-}
-.sc-root .scene-actions button.active {
-  background: var(--accent);
-  border-color: var(--accent);
-  color: #fff;
+  display: inline-flex;
+  align-items: center;
+  gap: 5px;
+  height: 24px;
+  padding: 0 8px;
+  border-color: transparent;
+  background: transparent;
+  color: var(--text);
+  font-size: 11px;
 }
 
-/* Right-click menu */
+.sc-root .scene-actions button:hover {
+  background: var(--btn-hover);
+}
+
+.sc-root .scene-actions button.active {
+  border-color: var(--accent-dim);
+  color: var(--accent);
+}
+
+/* Right-click menu (positioned by the engine inside #viewport) */
 .sc-root #sceneMenu {
   position: absolute;
   z-index: 6;
-  min-width: 200px;
+  min-width: 210px;
   display: flex;
   flex-direction: column;
   padding: 4px;
-  background: var(--panel);
   border: 1px solid var(--line);
-  border-radius: 8px;
-  box-shadow: 0 10px 30px rgba(0, 0, 0, 0.45);
+  border-radius: 4px;
+  background: #2b2d2f;
+  box-shadow: 0 12px 28px rgba(0, 0, 0, 0.5);
 }
-.sc-root #sceneMenu[hidden] { display: none; }
+
 .sc-root #sceneMenu button {
   border: 0;
-  background: none;
+  background: transparent;
   text-align: left;
-  padding: 7px 10px;
-  border-radius: 5px;
+  padding: 6px 9px;
+  border-radius: 3px;
+  font-size: 11px;
 }
-.sc-root #sceneMenu button:hover:not(:disabled) { background: var(--panel-2); }
-.sc-root #sceneMenu button.danger { color: #ff6b78; }
-.sc-root #sceneMenu hr { border: 0; border-top: 1px solid var(--line); margin: 4px 2px; }
+
+.sc-root #sceneMenu button:hover:not(:disabled) {
+  background: var(--btn-hover);
+}
+
+.sc-root #sceneMenu button.danger {
+  color: var(--danger);
+}
+
+.sc-root #sceneMenu hr {
+  margin: 4px 2px;
+  border: 0;
+  border-top: 1px solid var(--line-soft);
+}
 
 /* Export tab: custom aspect ratio W : H */
-.sc-root .ratio-custom {
-  display: grid;
-  grid-template-columns: 1fr auto 1fr;
-  align-items: end;
-  gap: 6px;
-  margin: -2px 0 6px;
+.sc-root .ratio-custom label {
+  margin: 0;
 }
-.sc-root .ratio-custom[hidden] { display: none; }
-.sc-root .ratio-custom label { margin: 0; }
-.sc-root .ratio-colon { padding-bottom: 6px; color: var(--muted); font-weight: 700; }
-.sc-root #weavyUrl.invalid { border-color: #ff4d5e; }
 
-@media (max-width: 760px) {
-  .sc-root #scenesBar { flex-direction: column; align-items: stretch; }
-  .sc-root .scene-actions { align-self: flex-end; }
-  .sc-root .scene-empty { display: none; }
+@media (max-width: 900px) {
+  .sc-root .scene-actions span {
+    display: none;
+  }
+
+  .sc-root .scene-actions button {
+    width: 26px;
+    padding: 0;
+    justify-content: center;
+  }
 }

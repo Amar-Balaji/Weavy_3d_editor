@@ -31,6 +31,9 @@ function toast(msg, kind = 'info', ms = 4500) {
   el.className = `show ${kind}`;
   clearTimeout(toastTimer);
   toastTimer = setTimeout(() => (el.className = ''), ms);
+  // Let the UI shell (uiChrome.ts) react to engine events without the engine
+  // having to know about dialogs, notifications or the unsaved-changes marker.
+  root.dispatchEvent(new CustomEvent('sc:toast', { detail: { message: msg, kind } }));
 }
 
 function downloadBlob(blob, filename) {
@@ -2800,6 +2803,18 @@ function refreshOutliner() {
     if (node === selected && selection.length > 1) li.classList.add('primary');
     if (!node.visible) li.classList.add('hidden-obj');
     if (locked) li.classList.add('locked-obj');
+    // Type column of the Scene Explorer (see scene-composer.css)
+    const kind = node.userData.kind;
+    li.dataset.type =
+      kind === 'group'
+        ? 'Group'
+        : kind === 'glb'
+          ? 'Mesh'
+          : kind === 'splat'
+            ? 'Splat'
+            : node.userData.primType
+              ? node.userData.primType[0].toUpperCase() + node.userData.primType.slice(1)
+              : 'Mesh';
 
     // collapse / expand triangle (groups only)
     const twist = document.createElement('button');
