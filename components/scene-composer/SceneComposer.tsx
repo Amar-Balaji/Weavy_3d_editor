@@ -3,6 +3,7 @@
 import { useEffect, useRef } from 'react';
 import './scene-composer.css';
 import './scenes.css';
+import './splash.css';
 
 /**
  * Scene Composer shell.
@@ -24,17 +25,24 @@ export default function SceneComposer() {
     const el = rootRef.current;
     if (!el) return;
 
-    // Chrome first so the shell reacts immediately; the 3D engine is lazy
-    // because three.js only runs in the browser.
-    import('./uiChrome').then((mod) => {
-      if (cancelled || !rootRef.current) return;
-      disposeChrome = mod.createChrome(rootRef.current) as () => void;
-    });
-
-    import('./sceneEngine').then((mod: any) => {
-      if (cancelled || !rootRef.current) return;
-      disposeEngine = mod.createComposer(rootRef.current) as () => void;
-    });
+    // Chrome first so the shell (and the splash driver) is listening before the
+    // engine fires `sc:ready` / `sc:project`; the 3D engine is lazy because
+    // three.js only runs in the browser.
+    import('./uiChrome')
+      .then((mod) => {
+        if (cancelled || !rootRef.current) return null;
+        disposeChrome = mod.createChrome(rootRef.current) as () => void;
+        return import('./sceneEngine');
+      })
+      .then((mod: any) => {
+        if (!mod || cancelled || !rootRef.current) return;
+        disposeEngine = mod.createComposer(rootRef.current) as () => void;
+      })
+      .catch((err) => {
+        console.error('Scene Composer failed to start', err);
+        // Never leave the splash covering a dead editor.
+        rootRef.current?.dispatchEvent(new CustomEvent('sc:ready'));
+      });
 
     return () => {
       cancelled = true;
@@ -82,6 +90,11 @@ export default function SceneComposer() {
           <g id="i-warning"><path d="M10 3.5 17.5 16.5h-15z" /><path d="M10 8.5v3.5M10 14.2v.6" /></g>
           <g id="i-success"><circle cx="10" cy="10" r="7.5" /><path d="m6.4 10 2.6 2.6 4.6-5.2" /></g>
           <g id="i-cube"><path d="M10 2.5 17 6.2v7.6L10 17.5 3 13.8V6.2z" /><path d="m3 6.2 7 3.8 7-3.8M10 10v7.5" /></g>
+          <g id="i-mark">
+            <path d="M10 2 18 6.5v7L10 18 2 13.5v-7z" fill="#5CA0AE" stroke="none" />
+            <path d="M10 2v8M10 10l8-3.5M10 10L2 13.5M10 10v8" stroke="#B6DDE3" strokeWidth="1" fill="none" />
+          </g>
+          <g id="i-new"><path d="M5 2.5h6l4 4v11H5z" /><path d="M11 2.5v4h4" /><path d="M10 10.5v4.5M7.75 12.75h4.5" /></g>
         </defs>
       </svg>
 
@@ -95,8 +108,8 @@ export default function SceneComposer() {
       {/* ------------------------------------------------------ window chrome */}
       <header id="appChrome">
         <div className="titlebar">
-          <span className="app-mark" aria-hidden="true">
-            ◆
+          <span className="app-mark-ico" aria-hidden="true">
+            <svg viewBox="0 0 20 20" width="20" height="20"><use href="#i-mark" /></svg>
           </span>
           <span className="app-title" id="appTitle">
             Untitled — Scene Composer
@@ -142,6 +155,14 @@ export default function SceneComposer() {
           <div className="tb-group">
             <button
               type="button"
+              id="btnNewProject"
+              className="tb-icon"
+              title="New project — start again from an empty scene"
+            >
+              <svg className="sc-i" viewBox="0 0 20 20" aria-hidden="true"><use href="#i-new" /></svg>
+            </button>
+            <button
+              type="button"
               id="btnLoadProject"
               className="tb-icon"
               title="Open a saved project (.zip or .json)"
@@ -156,7 +177,6 @@ export default function SceneComposer() {
             >
               <svg className="sc-i" viewBox="0 0 20 20" aria-hidden="true"><use href="#i-save" /></svg>
             </button>
-            <span className="tb-sep" aria-hidden="true" />
             <button type="button" id="btnUndo" className="tb-icon" title="Undo (Ctrl+Z)">
               <svg className="sc-i" viewBox="0 0 20 20" aria-hidden="true"><use href="#i-undo" /></svg>
             </button>
@@ -168,6 +188,14 @@ export default function SceneComposer() {
           <span className="tb-sep" aria-hidden="true" />
 
           <div className="tb-group" aria-label="Transform mode">
+            <button
+              type="button"
+              data-mode="select"
+              className="tb-icon"
+              title="Select only — hides the move/rotate/scale gizmo (Q toggles world/local)"
+            >
+              <svg className="sc-i" viewBox="0 0 20 20" aria-hidden="true"><use href="#i-select" /></svg>
+            </button>
             <button type="button" data-mode="translate" className="tb-btn active" title="Move (W)">
               <svg className="sc-i" viewBox="0 0 20 20" aria-hidden="true"><use href="#i-move" /></svg>
               <span>Move</span>
@@ -532,15 +560,15 @@ export default function SceneComposer() {
                   <div className="xyz">
                     <label>
                       W <small>X</small>
-                      <input id="dimW" type="number" step="0.1" min="0" />
+                      <input id="dimW" type="number" step="50" min="0" data-step-mm="50" />
                     </label>
                     <label>
                       H <small>Y</small>
-                      <input id="dimH" type="number" step="0.1" min="0" />
+                      <input id="dimH" type="number" step="50" min="0" data-step-mm="50" />
                     </label>
                     <label>
                       D <small>Z</small>
-                      <input id="dimD" type="number" step="0.1" min="0" />
+                      <input id="dimD" type="number" step="50" min="0" data-step-mm="50" />
                     </label>
                   </div>
 
@@ -550,13 +578,13 @@ export default function SceneComposer() {
                   </div>
                   <div className="xyz">
                     <label>
-                      X<input id="posX" type="number" step="1" />
+                      X<input id="posX" type="number" step="50" data-step-mm="50" />
                     </label>
                     <label>
-                      Y<input id="posY" type="number" step="1" />
+                      Y<input id="posY" type="number" step="50" data-step-mm="50" />
                     </label>
                     <label>
-                      Z<input id="posZ" type="number" step="1" />
+                      Z<input id="posZ" type="number" step="50" data-step-mm="50" />
                     </label>
                   </div>
 
@@ -714,17 +742,18 @@ export default function SceneComposer() {
                     <input
                       id="nearClip"
                       type="range"
-                      min="1"
-                      max="10000"
+                      min="0"
+                      max="1000"
                       step="1"
-                      defaultValue="10"
-                      aria-label="Near clipping plane slider (mm)"
+                      defaultValue="250"
+                      aria-label="Near clipping plane slider (1 mm to 10 m, logarithmic)"
+                      title="1 mm at the left end, 10 m at the right end"
                     />
                     <input
                       id="nearClipNum"
                       type="number"
                       min="1"
-                      step="1"
+                      step="10"
                       defaultValue="10"
                       aria-label="Near clipping plane in millimetres"
                       title="Type any distance in mm — no upper limit"
@@ -983,8 +1012,8 @@ export default function SceneComposer() {
               <svg className="sc-i" viewBox="0 0 20 20"><use href="#i-warning" /></svg>
             </span>
             <div className="dialog-copy">
-              <h3>Save changes before exiting?</h3>
-              <p>
+              <h3 id="dlgExitHeading">Save changes before exiting?</h3>
+              <p id="dlgExitMessage">
                 “Untitled” has unsaved changes. If you exit without saving, those changes will be lost.
               </p>
             </div>
@@ -993,6 +1022,34 @@ export default function SceneComposer() {
             <button type="button" data-dialog-close="exit">Cancel</button>
             <button type="button" id="btnExitWithoutSaving">Exit Without Saving</button>
             <button type="button" className="primary" id="btnSaveAndExit">Save &amp; Exit</button>
+          </div>
+        </div>
+
+        <div className="dialog" id="dialogNewProject" role="dialog" aria-modal="true" aria-labelledby="dlgNewTitle" hidden>
+          <div className="dialog-title">
+            <span className="app-mark" aria-hidden="true">◆</span>
+            <span id="dlgNewTitle">New Project</span>
+            <button type="button" className="dialog-close" data-dialog-close="newProject" aria-label="Close">
+              <svg className="sc-i" viewBox="0 0 20 20" aria-hidden="true"><use href="#i-close" /></svg>
+            </button>
+          </div>
+          <div className="dialog-message">
+            <span className="dialog-glyph warn" aria-hidden="true">
+              <svg className="sc-i" viewBox="0 0 20 20"><use href="#i-warning" /></svg>
+            </span>
+            <div className="dialog-copy">
+              <h3>Start a new project?</h3>
+              <p>
+                The current scene is replaced by an empty one. Save it first if you want to keep it — this
+                can’t be undone.
+              </p>
+            </div>
+          </div>
+          <div className="dialog-actions">
+            <button type="button" data-dialog-close="newProject">Cancel</button>
+            <button type="button" className="primary" id="btnNewProjectConfirm" data-dialog-close="newProject">
+              New Project
+            </button>
           </div>
         </div>
 
@@ -1078,6 +1135,57 @@ export default function SceneComposer() {
         accept=".zip,.json,application/zip,application/json"
         hidden
       />
+
+      {/* ------------------------------------------------------------ splash */}
+      {/* Matches the Figma "Scene Composer · Splash" frame (node 2:1769) — no
+          progress bar, Blender-style: it just sits there until the user clicks
+          (or presses Enter/Space/Escape), then it disappears instantly. */}
+      <div
+        className="sc-splash"
+        id="splash"
+        role="dialog"
+        aria-modal="true"
+        aria-label="Scene Composer"
+        tabIndex={0}
+      >
+        <div className="splash-window">
+          <div className="splash-titlebar">
+            <img
+              className="splash-mark"
+              src="/splash/scene-composer-mark.svg"
+              alt=""
+              width={20}
+              height={20}
+            />
+            <span className="splash-appname">Scene Composer</span>
+          </div>
+
+          <div className="splash-body">
+            <div className="splash-copy">
+              <p className="splash-kicker">3D DESKTOP WORKSPACE</p>
+              <h1 className="splash-heading">
+                <span>Scene</span>
+                <span>Composer</span>
+              </h1>
+              <p className="splash-tagline">Model, frame and export your scenes.</p>
+            </div>
+
+            <div className="splash-viewport">
+              <img
+                className="splash-art"
+                src="/splash/project-grid-box-mesh.svg"
+                alt=""
+                width={500}
+                height={454}
+              />
+              <span className="splash-vp-label">[ Perspective ]  [ Edged Faces ]</span>
+              <span className="splash-vp-caption">BOX  /  STANDARD PRIMITIVE</span>
+            </div>
+          </div>
+
+          <div className="splash-border" aria-hidden="true" />
+        </div>
+      </div>
     </div>
   );
 }

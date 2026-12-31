@@ -131,14 +131,19 @@ const LAYOUT_MENU: MenuItem[] = [
 
 export function createChrome(root: HTMLElement): () => void {
   const $ = <T extends HTMLElement = HTMLElement>(id: string) => root.querySelector('#' + id) as T | null;
-  const listeners: Array<[EventTarget, string, EventListener]> = [];
+  const listeners: Array<[EventTarget, string, EventListener, AddEventListenerOptions?]> = [];
   const timers: number[] = [];
   const observers: MutationObserver[] = [];
 
-  const on = (target: EventTarget | null, type: string, fn: EventListener) => {
+  const on = (
+    target: EventTarget | null,
+    type: string,
+    fn: EventListener,
+    opts?: AddEventListenerOptions
+  ) => {
     if (!target) return;
-    target.addEventListener(type, fn);
-    listeners.push([target, type, fn]);
+    target.addEventListener(type, fn, opts);
+    listeners.push([target, type, fn, opts]);
   };
   const later = (fn: () => void, ms: number) => {
     timers.push(window.setTimeout(fn, ms));
@@ -186,20 +191,74 @@ export function createChrome(root: HTMLElement): () => void {
   };
 
   /* --------------------------------------------------------------- app title */
+  // The title bar shows the open project's file name. "Untitled" is only the
+  // state before a project has been opened or saved, and a trailing * marks
+  // unsaved changes (same convention as a desktop editor).
+  let projectName = '';
   let dirty = false;
+  // A scene that has never been written to a file (or opened from one) is still
+  // unsaved work — the editor boots with a default box, so closing it loses it.
+  let hasSavedCopy = false;
+
+  const needsExitWarning = () => dirty || !hasSavedCopy;
+
+  const titleText = () => `${projectName || 'Untitled'}${dirty ? '*' : ''} — Scene Composer`;
+
+  const renderTitle = () => {
+    const text = titleText();
+    const t = $('appTitle');
+    if (t) t.textContent = text;
+    document.title = text;
+
+    const label = projectName || 'Untitled';
+    const heading = $('dlgExitHeading');
+    const message = $('dlgExitMessage');
+    if (heading) heading.textContent = needsExitWarning() ? 'Save changes before exiting?' : 'Exit Scene Composer?';
+    if (message) {
+      message.textContent = dirty
+        ? `“${label}” has unsaved changes. If you exit without saving, those changes will be lost.`
+        : hasSavedCopy
+          ? `“${label}” has no unsaved changes. You can close this tab safely.`
+          : `“${label}” has not been saved to a file yet. If you exit now, the scene will be lost.`;
+    }
+  };
+
   const markDirty = () => {
     if (dirty) return;
     dirty = true;
-    const t = $('appTitle');
-    if (t) t.textContent = 'Untitled* — Scene Composer';
+    renderTitle();
   };
 
+  const setProject = (name: string, saved: boolean) => {
+    projectName = (name || '').trim();
+    dirty = false;
+    hasSavedCopy = saved;
+    renderTitle();
+  };
+
+  /* ------------------------------------------------- close / reload guard */
+  // A page can't show a custom dialog when the tab is closed, so ask for the
+  // browser's native "Leave site?" prompt. It stays armed until the project has
+  // been saved or opened and nothing changed since.
+  on(window, 'beforeunload', (e) => {
+    if (!needsExitWarning()) return;
+    const ev = e as BeforeUnloadEvent;
+    ev.preventDefault();
+    ev.returnValue = 'You have unsaved changes in Scene Composer.';
+  });
+
   /* ---------------------------------------------------------------- dialogs */
-  const DIALOG_IDS = ['exit', 'saveFailed', 'importFailed'] as const;
+  const DIALOG_IDS = ['exit', 'newProject', 'saveFailed', 'importFailed'] as const;
   type DialogKey = (typeof DIALOG_IDS)[number];
   const dialogEl = (key: DialogKey) =>
     $(
-      key === 'exit' ? 'dialogExit' : key === 'saveFailed' ? 'dialogSaveFailed' : 'dialogImportFailed',
+      key === 'exit'
+        ? 'dialogExit'
+        : key === 'newProject'
+          ? 'dialogNewProject'
+          : key === 'saveFailed'
+            ? 'dialogSaveFailed'
+            : 'dialogImportFailed',
     );
 
   const openDialog = (key: DialogKey) => {
@@ -404,6 +463,7 @@ export function createChrome(root: HTMLElement): () => void {
     if (e.target === $('dialogLayer')) closeDialog();
   });
   on($('btnExit'), 'click', () => openDialog('exit'));
+  on($('btnNewProject'), 'click', () => openDialog('newProject'));
   on($('btnExitWithoutSaving'), 'click', () => {
     closeDialog();
     window.close();
@@ -438,13 +498,56 @@ export function createChrome(root: HTMLElement): () => void {
     else if (/^(import failed|splat import failed|unsupported file)/i.test(msg)) openDialog('importFailed');
     const exported = msg.match(/^exported (.+?\.glb)/i);
     if (exported) showExportToast(exported[1]);
-    if (detail.kind === 'ok' || detail.kind === 'warn') markDirty();
+  });
+
+  // The engine fires `sc:change` from its undo choke point, so every real scene
+  // edit marks the project dirty — not every toast (exporting isn't an edit).
+  on(root, 'sc:change', () => markDirty());
+
+  // Project identity: fired when a project is opened, saved, or the editor boots.
+  on(root, 'sc:project', (e) => {
+    const detail = (e as CustomEvent).detail || {};
+    setProject(String(detail.name || ''), detail.saved === true);
   });
 
   on(root, 'input', (e) => {
     const t = e.target as HTMLElement | null;
-    if (t && (t.tagName === 'INPUT' || t.tagName === 'SELECT')) markDirty();
+    if (!t) return;
+    // Export file name doubles as the project name — keep the title in step.
+    if (t.id === 'fileName' && t instanceof HTMLInputElement) {
+      projectName = t.value.trim();
+      dirty = true;
+      renderTitle();
+      return;
+    }
+    if (t.id === 'explorerSearch') return; // search filter, not project data
+    if (t.tagName === 'INPUT' || t.tagName === 'SELECT') markDirty();
   });
+
+  /* ---------------------------------------------------- millimetre steppers */
+  // Number fields tagged data-step-mm step in whole millimetres: the spinner
+  // arrows already use the `step` attribute, this makes the scroll wheel match
+  // (50 → 100 → 150 …) instead of the browser's 1 mm nudge. Typing still takes
+  // any exact value.
+  on(
+    root,
+    'wheel',
+    (e) => {
+      const ev = e as WheelEvent;
+      if (!ev.deltaY) return;
+      const target = ev.target as HTMLElement | null;
+      const el = target?.closest('input[type="number"][data-step-mm]') as HTMLInputElement | null;
+      if (!el || el.disabled || el.readOnly) return;
+      const step = Number(el.dataset.stepMm) || 50;
+      const current = parseFloat(String(el.value).replace(',', '.'));
+      const next = (Number.isFinite(current) ? current : 0) + (ev.deltaY < 0 ? step : -step);
+      ev.preventDefault();
+      el.value = String(Math.round(next * 100) / 100);
+      el.dispatchEvent(new Event('input', { bubbles: true }));
+      el.dispatchEvent(new Event('change', { bubbles: true }));
+    },
+    { passive: false }
+  );
 
   /* ------------------------------------------------------- viewport label sync */
   const VIEW_NAMES: Record<string, string> = {
@@ -610,7 +713,37 @@ export function createChrome(root: HTMLElement): () => void {
 
   observe($('objCount'), syncExplorerCount, { childList: true, characterData: true, subtree: true });
 
+  /* ----------------------------------------------------------------- splash */
+  // The splash is React markup (see SceneComposer.tsx). It is a plain cover
+  // screen — no loading bar, Blender-style — and the only way out is the user
+  // dismissing it. Hard cut, never a fade.
+  const splash = $('splash');
+  let splashDone = false;
+
+  const finishSplash = () => {
+    if (splashDone || !splash) return;
+    splashDone = true;
+    splash.hidden = true;
+  };
+
+  // Click / tap anywhere (the overlay covers the whole window) dismisses it.
+  on(splash, 'click', (e) => {
+    e.preventDefault();
+    finishSplash();
+  });
+  // ...and so does Enter / Space / Escape, since the splash is focusable.
+  on(splash, 'keydown', (e) => {
+    const key = (e as KeyboardEvent).key;
+    if (key !== 'Enter' && key !== ' ' && key !== 'Escape') return;
+    e.preventDefault();
+    finishSplash();
+  });
+
+  // Focus the cover screen so Enter / Space / Escape work straight away.
+  splash?.focus?.();
+
   /* ------------------------------------------------------------------- initial */
+  renderTitle();
   syncViewportLabel();
   syncShotReadout();
   syncCoords();
@@ -624,7 +757,7 @@ export function createChrome(root: HTMLElement): () => void {
   }
 
   return () => {
-    listeners.forEach(([target, type, fn]) => target.removeEventListener(type, fn));
+    listeners.forEach(([target, type, fn, opts]) => target.removeEventListener(type, fn, opts));
     observers.forEach((mo) => mo.disconnect());
     timers.forEach((t) => window.clearTimeout(t));
     window.clearTimeout(exportTimer);

@@ -10,9 +10,13 @@ scene-composer-nextjs/
 │       └── page.tsx               # Route: /composer
 ├── components/
 │   └── scene-composer/
-│       ├── SceneComposer.tsx      # Client UI shell (outliner, panels, toolbars)
+│       ├── SceneComposer.tsx      # Client UI shell (outliner, panels, toolbars, splash)
 │       ├── sceneEngine.ts         # Three.js engine (scene, cameras, undo, I/O)
-│       └── scene-composer.css     # Dark theme styles
+│       ├── uiChrome.ts            # Menus, dialogs, readouts, splash driver, title bar
+│       ├── scene-composer.css     # Dark theme styles
+│       └── splash.css             # Startup splash (Figma "Scene Composer · Splash")
+├── public/
+│   └── splash/                    # Splash artwork (app mark, isometric viewport study)
 ├── package.json
 ├── tsconfig.json
 ├── next.config.js
@@ -33,9 +37,11 @@ scene-composer-nextjs/
 
 | File | Role |
 |------|------|
-| `SceneComposer.tsx` | React client component; mounts engine; HTML for outliner, dimensions, materials, camera props, scene settings, export/import |
+| `SceneComposer.tsx` | React client component; mounts engine; HTML for outliner, dimensions, materials, camera props, scene settings, export/import, startup splash |
 | `sceneEngine.ts` | Three.js scene, Orbit/Transform controls, primitives, multi-camera objects, undo/redo, tweens, GLB export, JSON project save/load |
+| `uiChrome.ts` | Menus, dialogs, readouts, drawers, project title, close-tab guard, splash progress |
 | `scene-composer.css` | Layout (toolbar / left / viewport / right) and dark UI tokens |
+| `splash.css` | Startup splash window (960 × 488) and its progress bar |
 
 ## Features
 
@@ -45,6 +51,8 @@ scene-composer-nextjs/
 - Undo / Redo (button + Ctrl+Z / Ctrl+Y)
 - Smooth eased transforms and camera fly-to
 - Self-contained JSON project save/load (primitives + base64 GLB + cameras + settings)
+- Title bar / browser tab show the open project's file name; unsaved changes add a `*` and ask before the tab closes
+- Startup splash with boot progress, dismissed on the first rendered frame
 - Dimensions in mm; Weavy-oriented PNG clipboard transfer
 
 ## Run locally

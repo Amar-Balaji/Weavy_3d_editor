@@ -1,0 +1,160 @@
+/* =============================================================================
+   Startup splash — Figma "Scene Composer · Splash" (node 2:1769)
+   960 × 488 window centred on a radial gradient: 34 px title bar, then a
+   left copy column (460) beside the isometric viewport study (500).
+   ========================================================================== */
+
+.sc-splash {
+  position: fixed;
+  inset: 0;
+  z-index: 200;
+  display: grid;
+  place-items: center;
+  padding: 24px;
+  background: radial-gradient(76% 50% at 50% 50%, #20272a 0%, #131517 100%);
+  /* No fade: a splash screen is swapped out, not dissolved. */
+  cursor: pointer;
+}
+
+.splash-window {
+  position: relative;
+  display: flex;
+  flex-direction: column;
+  width: min(960px, calc(100vw - 48px));
+  height: min(488px, calc(100vh - 48px));
+  overflow: hidden;
+  background: #292d30;
+  box-shadow: 0 22px 56px rgba(0, 0, 0, 0.55);
+}
+
+.splash-border {
+  position: absolute;
+  inset: 0;
+  border: 1px solid #565f62;
+  pointer-events: none;
+}
+
+/* ------------------------------------------------------------- title bar */
+.splash-titlebar {
+  display: flex;
+  flex: none;
+  align-items: center;
+  gap: 8px;
+  height: 34px;
+  padding-left: 12px;
+  background: #252628;
+}
+
+.splash-mark {
+  display: block;
+  width: 20px;
+  height: 20px;
+}
+
+.splash-appname {
+  font-size: 13px;
+  font-weight: 500;
+  color: #d8dcdf;
+  white-space: nowrap;
+}
+
+/* ---------------------------------------------------------------- content */
+.splash-body {
+  display: flex;
+  flex: 1 1 auto;
+  min-height: 0;
+  background: #262a2d;
+}
+
+.splash-copy {
+  display: flex;
+  flex: 1 1 460px;
+  flex-direction: column;
+  min-width: 0;
+  padding: 88px 44px 59px;
+}
+
+.splash-kicker {
+  margin: 0;
+  font-size: 11px;
+  font-weight: 600;
+  letter-spacing: 2px;
+  color: #96c9d4;
+}
+
+.splash-heading {
+  margin: 12px 0 0;
+  font-size: clamp(40px, 4.1vw, 58px);
+  font-weight: 600;
+  line-height: 1.035;
+  letter-spacing: -2.5px;
+  color: #edf3f5;
+}
+
+.splash-heading span {
+  display: block;
+}
+
+.splash-tagline {
+  margin: 12px 0 0;
+  font-size: 14px;
+  font-weight: 400;
+  color: #bcc6ca;
+}
+
+/* ------------------------------------------------------- viewport study */
+.splash-viewport {
+  position: relative;
+  flex: 0 0 500px;
+  overflow: hidden;
+  background: #202729;
+}
+
+.splash-art {
+  display: block;
+  width: 100%;
+  height: 100%;
+}
+
+.splash-vp-label {
+  position: absolute;
+  top: 20px;
+  left: 23px;
+  font-size: 11px;
+  font-weight: 500;
+  color: #b8cdd2;
+  white-space: pre;
+}
+
+.splash-vp-caption {
+  position: absolute;
+  top: 429px;
+  left: 278px;
+  font-size: 10px;
+  font-weight: 600;
+  letter-spacing: 1.25px;
+  color: #aabec2;
+  white-space: pre;
+}
+
+/* ------------------------------------------------------------ responsive */
+@media (max-width: 900px) {
+  .sc-splash {
+    padding: 16px;
+  }
+
+  .splash-viewport {
+    display: none;
+  }
+
+  .splash-copy {
+    flex: 1 1 auto;
+    padding: 44px 28px 40px;
+  }
+}
+
+@media (max-height: 560px) {
+  .splash-copy {
+    padding-top: 40px;
+  }
+}

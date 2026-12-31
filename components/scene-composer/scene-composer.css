@@ -153,6 +153,21 @@
   line-height: 1;
 }
 
+/* 20 × 20 product mark in the title bar (Figma: "Scene Composer mark" at 10,5) */
+.app-mark-ico {
+  display: grid;
+  flex: none;
+  place-items: center;
+  width: 20px;
+  height: 20px;
+}
+
+.app-mark-ico svg {
+  display: block;
+  width: 20px;
+  height: 20px;
+}
+
 .app-title {
   font-size: 12px;
   color: var(--text);
@@ -254,7 +269,7 @@
   display: flex;
   align-items: center;
   gap: 4px;
-  padding: 0 6px;
+  padding: 0 8px;
   background: var(--chrome);
   overflow-x: auto;
   overflow-y: hidden;
@@ -270,18 +285,20 @@
 .maintoolbar {
   height: var(--toolbar-h);
   border-top: 1px solid var(--line-soft);
+  background: #333537;
 }
 
 .viewtoolbar {
   height: var(--viewtoolbar-h);
   border-top: 1px solid var(--line-soft);
-  gap: 2px;
+  background: #2b2d2f;
+  gap: 4px;
 }
 
 .tb-group {
   display: flex;
   align-items: center;
-  gap: 2px;
+  gap: 4px;
   flex: none;
 }
 
@@ -294,63 +311,105 @@
   flex: none;
   width: 1px;
   height: 20px;
-  margin: 0 5px;
+  margin: 0 4px;
   background: var(--line);
 }
 
+/* Figma toolbar button: filled #3a3d3f box, 1 px #4f5255 border, 2 px radius. */
 .tb-btn {
   display: inline-flex;
   align-items: center;
-  gap: 5px;
+  justify-content: center;
+  gap: 6px;
   height: 28px;
-  padding: 0 8px;
-  border: 1px solid transparent;
-  border-radius: 3px;
-  background: transparent;
+  padding: 0 7px;
+  border: 1px solid var(--line);
+  border-radius: 2px;
+  background: var(--btn);
   color: var(--text);
-  font-size: 11px;
+  font-size: 12px;
+  font-weight: 500;
 }
 
 .tb-btn:hover:not(:disabled) {
   background: var(--btn-hover);
-  border-color: transparent;
+  border-color: #628892;
 }
 
 .tb-btn.active {
-  background: var(--btn);
-  border-color: var(--line);
-  color: var(--text);
+  background: var(--btn-hover);
+  border-color: #628892;
+  color: #edf5f7;
 }
 
 .tb-icon {
   display: inline-grid;
   place-items: center;
-  width: 28px;
+  width: 32px;
   height: 28px;
   padding: 0;
-  border: 1px solid transparent;
-  border-radius: 3px;
-  background: transparent;
-  color: var(--muted);
+  border: 1px solid var(--line);
+  border-radius: 2px;
+  background: var(--btn);
+  color: var(--text);
 }
 
 .tb-icon:hover:not(:disabled) {
   background: var(--btn-hover);
-  color: var(--text);
+  border-color: #628892;
 }
 
 .tb-icon.active {
-  background: var(--btn);
-  color: var(--accent);
-  border-color: var(--line);
+  background: var(--btn-hover);
+  border-color: #628892;
+  color: #edf5f7;
 }
 
+.tb-btn:disabled,
+.tb-icon:disabled {
+  opacity: 0.4;
+  cursor: default;
+}
+
+/* Fixed widths from the Figma toolbar. Pinning them keeps the row pixel-aligned
+   regardless of which UI font (Inter / Segoe UI) resolves at runtime. */
+#btnSpace { width: 79px; }
+[data-mode='translate'] { width: 76px; }
+[data-mode='rotate'] { width: 82px; }
+[data-mode='scale'] { width: 76px; }
+[data-add='box'] { width: 67px; }
+[data-add='sphere'] { width: 83px; }
+[data-add='cylinder'] { width: 89px; }
+[data-add='cone'] { width: 74px; }
+[data-add='plane'] { width: 76px; }
+#btnImport { width: 87px; }
+#btnShot { width: 112px; }
+#btnExport { width: 111px; }
+#btnWeavy { width: 151px; }
+
+/* Viewport / display toolbar (Figma: 56 · 51 · 55 · 55 · 63 · 72 · 65 · 62) */
+[data-view='persp'] { width: 56px; }
+[data-view='top'] { width: 51px; }
+[data-view='front'] { width: 55px; }
+[data-view='right'] { width: 55px; }
+#btnFocus { width: 63px; }
+[data-display='shaded'] { width: 72px; }
+[data-display='canny'] { width: 65px; }
+[data-display='depth'] { width: 62px; }
+
+/* "Viewport layout ▾" is plain text in the Figma design, not a boxed button. */
 .tb-menu-btn {
   height: 24px;
   padding: 0 8px;
-  border-color: var(--line-soft);
-  background: var(--btn);
+  border-color: transparent;
+  background: transparent;
   font-size: 11px;
+  font-weight: 400;
+}
+
+.tb-menu-btn:hover:not(:disabled) {
+  background: var(--btn-hover);
+  border-color: transparent;
 }
 
 .drawer-toggle {
@@ -571,9 +630,9 @@
 
 .explorer-columns {
   display: grid;
-  grid-template-columns: 20px 20px 14px minmax(0, 1fr) 58px;
+  grid-template-columns: 20px 20px 20px minmax(0, 1fr) 58px;
   align-items: center;
-  gap: 2px;
+  column-gap: 8px;
   flex: none;
   height: 25px;
   padding: 0 8px;
@@ -582,9 +641,10 @@
   font-size: 11px;
 }
 
+/* "Name" spans the icon column + the name column, so it starts where the
+   heading sits in Figma (64 px) while object names start after the type icon. */
 .explorer-columns .col-name {
-  grid-column: 4;
-  padding-left: 6px;
+  grid-column: 3 / span 2;
 }
 
 .explorer-columns .col-type {
@@ -611,10 +671,11 @@
 }
 
 #outliner li {
-  display: flex;
+  display: grid;
+  grid-template-columns: 20px 20px 20px minmax(0, 1fr) 58px;
   align-items: center;
-  gap: 2px;
-  height: 24px;
+  column-gap: 8px;
+  height: 30px;
   padding-right: 8px;
   font-size: 12px;
   color: var(--text);
@@ -624,7 +685,7 @@
 
 #outliner li::after {
   content: attr(data-type);
-  order: 4;
+  grid-column: 5;
   flex: none;
   width: 58px;
   text-align: right;
@@ -635,24 +696,25 @@
   white-space: nowrap;
 }
 
-/* Engine emits twist, eye, name, lock — re-order to eye · lock · twist · name · type
-   so the rows line up with the explorer column headings. */
+/* Engine emits eye · lock · twist/kind · name — place them in the Figma columns
+   (eye 8, lock 36, type icon 64, name 92, type right-aligned). */
 #outliner li > .eye {
-  order: 0;
+  grid-column: 1;
 }
 
 #outliner li > .lock {
-  order: 1;
+  grid-column: 2;
   font-size: 9px;
   opacity: 0.85;
 }
 
-#outliner li > .twist {
-  order: 2;
+#outliner li > .twist,
+#outliner li > .kind {
+  grid-column: 3;
 }
 
 #outliner li > .nm {
-  order: 3;
+  grid-column: 4;
 }
 
 #outliner li:hover {
@@ -683,7 +745,8 @@
 
 #outliner .twist,
 #outliner .eye,
-#outliner .lock {
+#outliner .lock,
+#outliner .kind {
   display: grid;
   place-items: center;
   flex: none;
@@ -698,8 +761,25 @@
   line-height: 1;
 }
 
+#outliner .kind .sc-i {
+  width: 18px;
+  height: 18px;
+  opacity: 0.85;
+}
+
+#outliner .eye .sc-i,
+#outliner .lock .sc-i {
+  width: 16px;
+  height: 16px;
+  stroke-width: 1.3;
+}
+
+#outliner .eye.off {
+  opacity: 0.35;
+}
+
 #outliner .twist {
-  width: 14px;
+  width: 20px;
   font-size: 9px;
 }
 
@@ -725,7 +805,6 @@
 #outliner .nm {
   flex: 1;
   min-width: 0;
-  padding-left: 6px;
   overflow: hidden;
   text-overflow: ellipsis;
   white-space: nowrap;
@@ -975,7 +1054,7 @@
 }
 
 .tabs button {
-  flex: 1;
+  flex: none;
   padding: 0 4px;
   border: 0;
   border-radius: 0;
@@ -983,6 +1062,23 @@
   background: transparent;
   color: var(--muted);
   font-size: 11px;
+}
+
+/* Figma tab widths: Object 70 · Dimensions 102 · Scene 75 · Export 81 = 328 */
+.tabs [data-tab='object'] {
+  width: 70px;
+}
+
+.tabs [data-tab='dims'] {
+  width: 102px;
+}
+
+.tabs [data-tab='scene'] {
+  width: 75px;
+}
+
+.tabs [data-tab='export'] {
+  width: 81px;
 }
 
 .tabs button:hover {
@@ -1338,9 +1434,12 @@
 }
 
 .readout-box {
+  display: grid;
+  place-items: center;
   flex: none;
-  min-width: 62px;
-  padding: 3px 8px;
+  width: 72px;
+  height: 28px;
+  padding: 0;
   border: 1px solid var(--line);
   border-radius: 3px;
   background: var(--sunken);
@@ -1356,12 +1455,21 @@
   white-space: nowrap;
 }
 
+/* X / Y / Z readouts: 83 × 28 boxes, centred text (Figma playback row). */
 .coord {
+  display: grid;
+  place-items: center;
   flex: none;
+  width: 83px;
+  height: 28px;
   color: var(--muted);
   font-size: 11px;
   font-variant-numeric: tabular-nums;
   white-space: nowrap;
+}
+
+.playback .tb-icon {
+  width: 36px;
 }
 
 .statusbar {

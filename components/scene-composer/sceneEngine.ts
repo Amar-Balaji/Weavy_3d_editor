@@ -239,6 +239,15 @@ function pushHistory(cmd) {
   if (undoStack.length > MAX_HISTORY) undoStack.shift();
   redoStack.length = 0;
   updateUndoRedoButtons();
+  // Every undoable edit lands here, so this is the one place the shell needs to
+  // hear about to mark the project dirty (title bar * and the close-tab guard).
+  root.dispatchEvent(new CustomEvent('sc:change'));
+}
+
+/** Tells the shell which project is open. `saved: true` = just saved or loaded,
+ *  so closing the tab no longer needs a warning until the next edit. */
+function notifyProject(name, saved = false) {
+  root.dispatchEvent(new CustomEvent('sc:project', { detail: { name, saved } }));
 }
 
 function undo() {
@@ -285,12 +294,13 @@ const BINDINGS = {
   weavyUrl: 'weavyUrl', openWeavy: 'openWeavy', fileName: 'fileName',
   bg: 'bgColor', ambient: 'ambientInt', sun: 'sunInt', sunAz: 'sunAz', shadows: 'shadows', grid: 'showGrid',
   focal: 'focalLength',
-  nearClip: 'nearClip',
+  // nearClip is NOT in this map: its slider is logarithmic, so it is bound by hand
+  // in bindSettings() next to the typed mm box.
   sceneSaveVis: 'sceneSaveVis', sceneSaveEnv: 'sceneSaveEnv', sceneTransition: 'sceneTransition', scenePause: 'scenePause',
   splatLod: 'splatLod',
   splatStill: 'splatStill',
 };
-const NUMERIC_KEYS = new Set(['ambient', 'sun', 'sunAz', 'sceneTransition', 'scenePause', 'customW', 'customH', 'focal', 'nearClip']);
+const NUMERIC_KEYS = new Set(['ambient', 'sun', 'sunAz', 'sceneTransition', 'scenePause', 'customW', 'customH', 'focal']);
 
 async function loadSettings() {
   try { Object.assign(settings, JSON.parse(localStorage.getItem('sc-settings') || '{}')); } catch (e) { console.warn(e); }
@@ -330,7 +340,17 @@ function bindSettings() {
     });
   }
 
-  // Near clip also has a typed mm box next to the slider — same setting, live while typing
+  // Near clip: a logarithmic slider plus a typed mm box — same setting, live while dragging/typing
+  const nearSlider = $('nearClip');
+  if (nearSlider) {
+    const commit = () => {
+      settings.nearClip = nearSliderToMm(nearSlider.value);
+      saveSettings();
+      applySettings();
+    };
+    on(nearSlider, 'input', commit);
+    on(nearSlider, 'change', commit);
+  }
   const nearNum = $('nearClipNum');
   if (nearNum) {
     const commit = (normalise) => {
@@ -378,8 +398,38 @@ const camera = new THREE.PerspectiveCamera(DEFAULT_FOV, 1, 0.01, 2000);
 camera.position.set(4, 3, 5);
 
 const orbit = new OrbitControls(camera, renderer.domElement);
-orbit.enableDamping = true;
+// Blender-style navigation: no damping / inertia. The view stops the instant the
+// mouse button is released instead of gliding on for another half second.
+orbit.enableDamping = false;
 orbit.target.set(0, 0.5, 0);
+// The render loop is on-demand, so every orbit change (drag, wheel, pinch) has to
+// wake it — with damping off there is no easing tail to keep it alive.
+orbit.addEventListener('change', () => wake(200));
+
+/* ------------------------------------------------------------------ */
+/* Navigation: Alt + middle mouse = orbit (Blender-style)               */
+/* ------------------------------------------------------------------ */
+// Left-drag no longer orbits (it is reserved for selection / the gizmo), so the
+// camera is driven by Alt + middle-drag, middle-drag (zoom) and right-drag (pan).
+const NAV_DEFAULT = { LEFT: null, MIDDLE: THREE.MOUSE.DOLLY, RIGHT: THREE.MOUSE.PAN };
+const NAV_ALT = { LEFT: null, MIDDLE: THREE.MOUSE.ROTATE, RIGHT: THREE.MOUSE.PAN };
+// Apply the default map now — OrbitControls ships with LEFT: ROTATE.
+orbit.mouseButtons = NAV_DEFAULT;
+let altOrbit = false;
+function setAltOrbit(next) {
+  if (next === altOrbit) return;
+  altOrbit = next;
+  orbit.mouseButtons = next ? NAV_ALT : NAV_DEFAULT;
+}
+// Read the modifier at press time. This is a window CAPTURE listener, so it runs
+// before OrbitControls' own pointerdown handler on the canvas and the remap is
+// already in place for this press.
+on(window, 'pointerdown', (e) => setAltOrbit(!!e.altKey), true);
+on(window, 'keydown', (e) => { if (e.key === 'Alt') setAltOrbit(true); });
+on(window, 'keyup', (e) => { if (e.key === 'Alt') setAltOrbit(false); });
+on(window, 'blur', () => setAltOrbit(false));
+// A middle-button drag must not start Chrome's autoscroll puck.
+on(renderer.domElement, 'pointerdown', (e) => { if (e.button === 1) e.preventDefault(); });
 
 const ambient = new THREE.AmbientLight(0xffffff, DEFAULTS.ambient);
 const sun = new THREE.DirectionalLight(0xffffff, DEFAULTS.sun);
@@ -1245,8 +1295,21 @@ function applyFocal() {
 
 const NEAR_MIN_MM = 1;
 /** Only a sanity stop (1000 m, still inside the 2000 m far plane) — effectively unlimited.
- *  The slider's own max is 10000 mm in the markup and grows if a larger value is typed. */
+ *  The slider itself covers 1 mm .. 10 m; larger typed values are allowed. */
 const NEAR_MAX_MM = 1000000;
+/**
+ * The near-clip slider is logarithmic. A linear 1 mm .. 10 m track put the 10 mm
+ * default at 0.1 % — the thumb sat against the left end and read as "zero", and
+ * one pixel was worth ~100 mm. Mapping 0..1000 onto 1 mm .. 10 m puts the default
+ * at 25 % and keeps every part of the range reachable.
+ */
+const NEAR_SLIDER_STEPS = 1000;
+const NEAR_SLIDER_TOP_MM = 10000;
+const NEAR_SLIDER_DECADES = Math.log10(NEAR_SLIDER_TOP_MM / NEAR_MIN_MM);
+const nearMmToSlider = (mm) =>
+  Math.round((Math.log10(Math.max(NEAR_MIN_MM, mm) / NEAR_MIN_MM) / NEAR_SLIDER_DECADES) * NEAR_SLIDER_STEPS);
+const nearSliderToMm = (v) =>
+  Math.round(NEAR_MIN_MM * Math.pow(10, (Math.max(0, Math.min(NEAR_SLIDER_STEPS, +v || 0)) / NEAR_SLIDER_STEPS) * NEAR_SLIDER_DECADES));
 /**
  * Near clipping plane (mm). Everything closer to the camera than this is cut
  * away: meshes by the camera's own near plane, gaussian splats by uNearClip in
@@ -1264,12 +1327,7 @@ function applyNearClip() {
   const out = $('nearClipVal');
   if (out) out.textContent = mm >= 1000 ? `${(mm / 1000).toFixed(2)} m` : `${Math.round(mm)} mm`;
   const slider = $('nearClip');
-  if (slider) {
-    // Grow only: raising the max mid-drag would snap the thumb. A typed value above
-    // the current range widens it so the thumb still shows where the plane is.
-    if (mm > +slider.max) slider.max = String(Math.ceil(mm));
-    if (document.activeElement !== slider) slider.value = String(mm);
-  }
+  if (slider && document.activeElement !== slider) slider.value = String(nearMmToSlider(mm));
   const num = $('nearClipNum');
   if (num && document.activeElement !== num) num.value = String(Math.round(mm));
 }
@@ -2165,12 +2223,21 @@ function selectionBox() {
   return box;
 }
 
+/** 'translate' | 'rotate' | 'scale' | 'select' — 'select' hides the gizmo. */
+let gizmoMode = 'translate';
+
 /** Place the gizmo on the right target: single object, or multi-select pivot at bounds center. */
 function syncSelectionGizmo() {
   // detach first
   tc.detach();
   tcHelper.visible = false;
   selectionPivot.visible = false;
+
+  // Select mode (toolbar pointer) keeps the gizmo off entirely.
+  if (gizmoMode === 'select') {
+    gizmoTargets = [];
+    return;
+  }
 
   // Locked objects never get a gizmo, so a stray drag can never move them.
   const targets = transformTargets();
@@ -2797,7 +2864,7 @@ function refreshOutliner() {
     const collapsed = group && collapsedGroups.has(node.userData.sid);
 
     const li = document.createElement('li');
-    li.style.paddingLeft = `${6 + depth * 13}px`;
+    li.style.paddingLeft = `${8 + depth * 13}px`;
     if (group) li.classList.add('group-row');
     if (isSelected(node)) li.classList.add('selected');
     if (node === selected && selection.length > 1) li.classList.add('primary');
@@ -2816,12 +2883,14 @@ function refreshOutliner() {
               ? node.userData.primType[0].toUpperCase() + node.userData.primType.slice(1)
               : 'Mesh';
 
-    // collapse / expand triangle (groups only)
-    const twist = document.createElement('button');
-    twist.type = 'button';
-    twist.className = 'twist';
-    twist.textContent = group ? (collapsed ? '▸' : '▾') : '';
+    // Column 3 of the row: collapse triangle for groups, type icon for objects
+    // (Figma: eye 8 · lock 36 · icon 64 · name 92 · type right-aligned).
+    let marker;
     if (group) {
+      const twist = document.createElement('button');
+      twist.type = 'button';
+      twist.className = 'twist';
+      twist.textContent = collapsed ? '▸' : '▾';
       twist.title = collapsed ? 'Expand group' : 'Collapse group';
       twist.addEventListener('click', (e) => {
         e.stopPropagation();
@@ -2830,16 +2899,25 @@ function refreshOutliner() {
         else collapsedGroups.add(sid);
         refreshOutliner();
       });
+      marker = twist;
     } else {
-      twist.disabled = true;
-      twist.tabIndex = -1;
+      const KIND_ICONS = {
+        box: 'i-box', sphere: 'i-sphere', cylinder: 'i-cylinder',
+        cone: 'i-cone', plane: 'i-plane', glb: 'i-cube', splat: 'i-grid',
+      };
+      const iconId = KIND_ICONS[kind] || KIND_ICONS[node.userData.primType] || 'i-cube';
+      const kindIcon = document.createElement('span');
+      kindIcon.className = 'kind';
+      kindIcon.setAttribute('aria-hidden', 'true');
+      kindIcon.innerHTML = `<svg class="sc-i" viewBox="0 0 20 20"><use href="#${iconId}"></use></svg>`;
+      marker = kindIcon;
     }
 
     const eye = document.createElement('button');
     eye.type = 'button';
-    eye.className = 'eye';
+    eye.className = 'eye' + (node.visible ? '' : ' off');
     eye.title = node.visible ? 'Hide (H)' : 'Show (H)';
-    eye.textContent = node.visible ? '●' : '○';
+    eye.innerHTML = `<svg class="sc-i" viewBox="0 0 20 20" aria-hidden="true"><use href="#i-eye"></use></svg>`;
     eye.addEventListener('click', (e) => { e.stopPropagation(); toggleVisible(node); });
 
     const nm = document.createElement('span');
@@ -2851,7 +2929,7 @@ function refreshOutliner() {
     const lock = document.createElement('button');
     lock.type = 'button';
     lock.className = 'lock' + (ownLocked ? ' on' : '') + (!ownLocked && locked ? ' inherited' : '');
-    lock.textContent = ownLocked ? '🔒' : '🔓';
+    lock.innerHTML = `<svg class="sc-i" viewBox="0 0 20 20" aria-hidden="true"><use href="#i-lock"></use></svg>`;
     lock.title = ownLocked
       ? `Unlock this ${group ? 'group' : 'object'} (L)`
       : locked
@@ -2859,7 +2937,7 @@ function refreshOutliner() {
         : `Lock this ${group ? 'group' : 'object'} — no move / rotate / scale / delete (L)`;
     lock.addEventListener('click', (e) => { e.stopPropagation(); toggleLock(node); });
 
-    li.append(twist, eye, nm, lock);
+    li.append(eye, lock, marker, nm);
     li.addEventListener('click', (e) => {
       if (e.ctrlKey || e.metaKey) toggleSelect(node);
       else select(node);
@@ -4172,6 +4250,7 @@ async function saveProject() {
     }
     downloadBlob(makeZip(files), `${name}.zip`);
     toast(`Saved ${name}.zip → ${files.map((f) => f.name).join(' + ')}${glbNote}`, glbNote ? 'warn' : 'ok', 6000);
+    notifyProject(name, true); // saved: the title drops its * and shows the project name
   } catch (e) {
     console.error(e);
     toast(`Save failed: ${e.message || e}`, 'error');
@@ -4324,10 +4403,40 @@ async function loadProject(file) {
       setView('persp');
     }
     toast(`Project loaded: ${allObjects().length} object(s), ${scenes.length} scene(s)`, 'ok');
+    // The opened file names the project: title bar + exit dialog + close guard.
+    notifyProject(settings.fileName, true);
   } catch (e) {
     console.error(e);
     toast(`Open failed: ${e.message || e}`, 'error', 7000);
   }
+}
+
+/* ------------------------------------------------------------------ */
+/* New project                                                         */
+/* ------------------------------------------------------------------ */
+/** Empties the scene and starts again from one default box (like a fresh boot). */
+function newProject() {
+  stopPlaying();
+  closeSceneMenu();
+  select(null);
+  [...objectsRoot.children].forEach((o) => objectsRoot.remove(o));
+  collapsedGroups.clear();
+  undoStack.length = 0;
+  redoStack.length = 0;
+  updateUndoRedoButtons();
+  setScenes([], null);
+  settings.fileName = 'scene';
+  saveSettings();
+  syncSettingsUI();
+  applySettings();
+  addPrimitive('box');
+  undoStack.length = 0; // the starting box is not an undo step
+  redoStack.length = 0;
+  updateUndoRedoButtons();
+  refreshOutliner();
+  setView('persp');
+  notifyProject(''); // untitled + close guard armed again
+  toast('New project — untitled scene', 'ok', 3000);
 }
 
 /* ------------------------------------------------------------------ */
@@ -4391,9 +4500,18 @@ on($('fileInput'), 'change', async (e) => {
   e.target.value = '';
 });
 
+/** 'translate' | 'rotate' | 'scale' | 'select' — 'select' hides the gizmo. */
 function setMode(mode) {
   if (cannyFrozen || cannyGenerating) return;
-  tc.setMode(mode);
+  gizmoMode = mode;
+  if (mode === 'select') {
+    tc.detach();
+    tcHelper.visible = false;
+    selectionPivot.visible = false;
+  } else {
+    tc.setMode(mode);
+    syncSelectionGizmo();
+  }
   root.querySelectorAll('[data-mode]').forEach((b) => b.classList.toggle('active', b.dataset.mode === mode));
   wake(250); // the gizmo itself changed shape
 }
@@ -4423,6 +4541,7 @@ on($('btnShot'), 'click', saveScreenshot);
 on($('btnExport'), 'click', exportGLB);
 on($('btnWeavy'), 'click', transferToWeavy);
 on($('btnSaveProject'), 'click', saveProject);
+on($('btnNewProjectConfirm'), 'click', newProject);
 on($('btnLoadProject'), 'click', () => $('projectFileInput').click());
 on($('projectFileInput'), 'change', async (e) => {
   const file = e.target.files?.[0];
@@ -4574,8 +4693,8 @@ let splatCameraMoving = false;
 /** Consecutive slow still-frames — a single hitch must not wreck the quality. */
 let splatSlowStreak = 0;
 on(renderer.domElement, 'pointerdown', () => { canvasPointerDown = true; });
-on(window, 'pointerup', () => { canvasPointerDown = false; });
-on(window, 'pointercancel', () => { canvasPointerDown = false; });
+on(window, 'pointerup', () => { canvasPointerDown = false; wake(120); }); // draw the final frame of the drag
+on(window, 'pointercancel', () => { canvasPointerDown = false; wake(120); });
 on(window, 'blur', () => { canvasPointerDown = false; });
 
 function updateSplatLod(now) {
@@ -4768,6 +4887,12 @@ let disposed = false;
   updateUndoRedoButtons();
   wake(3000); // first frames + the initial splat quality ramp
   loop();
+  // Fresh editor: no project name and nothing to lose yet.
+  notifyProject('');
+  // Two frames: one to draw, one to be sure the canvas is actually on screen.
+  requestAnimationFrame(() => requestAnimationFrame(() => {
+    if (!disposed) root.dispatchEvent(new CustomEvent('sc:ready'));
+  }));
 })();
 
 return function dispose() {
